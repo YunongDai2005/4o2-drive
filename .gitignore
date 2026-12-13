@@ -1,0 +1,11 @@
+/target/
+**/.4o2-drive/
+**/4o2-drive/
+state.json
+state.lock
+.state-*
+*.pem
+*.der
+*.key
+.env*
+.DS_Store
