@@ -154,6 +154,10 @@ fn cli(dir: &TempDir, args: &[&str]) -> Vec<u8> {
 
 impl Fixture {
     async fn start(model: &str, extra: &[&str]) -> Self {
+        Self::start_with_cert(model, extra, false).await
+    }
+
+    async fn start_with_cert(model: &str, extra: &[&str], expiring: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mock = Arc::new(Mock::default());
@@ -171,6 +175,24 @@ impl Fixture {
                 ORIGIN,
             ],
         );
+        if expiring {
+            // Cross the real renewal boundary a few seconds after startup.
+            let path = dir.path().join("state.json");
+            let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let mut params = rcgen::CertificateParams::new(vec![
+                "localhost".into(),
+                "127.0.0.1".into(),
+                "::1".into(),
+            ])
+            .unwrap();
+            let now = time::OffsetDateTime::now_utc();
+            params.not_before = now - time::Duration::days(11);
+            params.not_after = now + time::Duration::hours(48) + time::Duration::seconds(3);
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            state["cert"] = json!(STANDARD.encode(params.self_signed(&key).unwrap().der()));
+            state["key"] = json!(STANDARD.encode(key.serialize_der()));
+            std::fs::write(path, state.to_string()).unwrap();
+        }
         let mut process = Process(
             Command::new(BIN)
                 .args(["serve", "--state-dir"])
@@ -196,18 +218,7 @@ impl Fixture {
             .unwrap();
         assert!(started.starts_with("Listening on "));
         let bundle: Value = serde_json::from_slice(&cli(&dir, &["pair", "--json"])).unwrap();
-        let persisted: Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).unwrap()).unwrap();
-        let der = STANDARD
-            .decode(persisted["cert"].as_str().unwrap())
-            .unwrap();
-        let client = Client::builder()
-            .no_proxy()
-            .timeout(WAIT)
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(reqwest::Certificate::from_der(&der).unwrap())
-            .build()
-            .unwrap();
+        let client = Self::pinned_client(&dir);
         Self {
             _process: process,
             dir,
@@ -215,6 +226,20 @@ impl Fixture {
             mock,
             client,
         }
+    }
+    fn pinned_client(dir: &TempDir) -> Client {
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+        let der = STANDARD
+            .decode(persisted["cert"].as_str().unwrap())
+            .unwrap();
+        Client::builder()
+            .no_proxy()
+            .timeout(WAIT)
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(reqwest::Certificate::from_der(&der).unwrap())
+            .build()
+            .unwrap()
     }
     fn token(&self) -> &str {
         self.bundle["token"].as_str().unwrap()
@@ -292,7 +317,7 @@ async fn pairing_and_http_security() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for name in ["state.json", "state.lock"] {
+        for name in ["state.json", "state.lock", "update.lock"] {
             assert_eq!(
                 f.dir
                     .path()
@@ -361,9 +386,11 @@ async fn pairing_and_http_security() {
         "http://localhost:4190"
     );
     let status: Value = response.json().await.unwrap();
+    assert!((12 * 86400..=13 * 86400).contains(&status["certRemainingSeconds"].as_i64().unwrap()));
     assert_eq!(
         status,
         json!({"ok":true,"protocol":"4o2-drive.v1","deviceId":f.bundle["deviceId"],
+        "certRemainingSeconds":status["certRemainingSeconds"],"certRenewalRequired":false,
         "deviceName":"Desk","certSha256Base64":f.bundle["certSha256Base64"],"certExpiresAt":f.bundle["certExpiresAt"],
         "backend":{"kind":"ollama","ready":true,"localVerified":true,"defaultModel":"demo","modalities":["text"]}})
     );
@@ -531,7 +558,12 @@ async fn webtransport_pin_origin_and_bidi_streams() {
     let connection = f.connect(ORIGIN, false).await.unwrap();
     let msg = json!({"op":"status","token":f.token()});
     let status = exchange(&connection, msg.to_string().as_bytes()).await;
-    assert_eq!(status, response(f.status(), 200).await);
+    let mut http = response(f.status(), 200).await;
+    // HTTP and QUIC can straddle a wall-clock second.
+    let remaining = status["certRemainingSeconds"].as_i64().unwrap();
+    assert!((remaining - 5..=remaining).contains(&http["certRemainingSeconds"].as_i64().unwrap()));
+    http["certRemainingSeconds"] = remaining.into();
+    assert_eq!(status, http);
     let bad = exchange(&connection, br#"{"op":"status","token":"bad"}"#).await;
     assert_eq!(bad["error"]["code"], "unauthorized");
     assert_eq!(bad["protocol"], "4o2-drive.v1");
@@ -729,4 +761,179 @@ async fn custom_https_leaf_is_independent_of_webtransport_pin() {
     .await;
     assert_eq!(result["certSha256Base64"], f.bundle["certSha256Base64"]);
     f.connect(ORIGIN, false).await.unwrap();
+}
+
+async fn wt_status(session: &Connection, token: &str) -> Value {
+    exchange(
+        session,
+        json!({"op":"status", "token":token}).to_string().as_bytes(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn rotate_token_revokes_http_and_open_webtransport_session_immediately() {
+    let mut f = Fixture::start("demo", &[]).await;
+    let session = f.connect(ORIGIN, false).await.unwrap();
+    let old = f.token().to_owned();
+    response(f.status(), 200).await;
+    assert_eq!(wt_status(&session, &old).await["ok"], true);
+
+    let notice = String::from_utf8(cli(&f.dir, &["rotate-token"])).unwrap();
+    assert!(!notice.contains("drv_tok_"));
+    for request in [f.status(), f.post().json(&run("puppy"))] {
+        assert_eq!(
+            response(request, 401).await["error"]["code"],
+            "unauthorized"
+        );
+    }
+    let mut job = run("puppy");
+    job["op"] = json!("run");
+    job["token"] = json!(old);
+    for denied in [
+        wt_status(&session, &old).await,
+        exchange(&session, job.to_string().as_bytes()).await,
+    ] {
+        assert_eq!(denied["status"], 401);
+        assert_eq!(denied["error"]["code"], "unauthorized");
+    }
+    assert_eq!(f.mock.count("/api/chat"), 0);
+
+    let fresh: Value = serde_json::from_slice(&cli(&f.dir, &["pair", "--json"])).unwrap();
+    assert!(fresh["token"] != old);
+    f.bundle["token"] = fresh["token"].clone();
+    assert!(f.bundle == fresh);
+    response(f.status(), 200).await;
+    assert_eq!(wt_status(&session, f.token()).await["ok"], true);
+    let new_session = f.connect(ORIGIN, false).await.unwrap();
+    assert_eq!(wt_status(&new_session, &old).await["status"], 401);
+    assert_eq!(wt_status(&new_session, f.token()).await["ok"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_renewal_preserves_sessions_and_reloads_tls_and_quic() {
+    let mut f = Fixture::start_with_cert(
+        "demo",
+        &["--https-bind", "127.0.0.1:0", "--cert-check-seconds", "1"],
+        true,
+    )
+    .await;
+    let session = f.connect(ORIGIN, false).await.unwrap();
+    let old = wt_status(&session, f.token()).await;
+    assert!(old["certRemainingSeconds"].as_i64().unwrap() <= 48 * 3600 + 3);
+    let https = format!("{}/v1/status", f.bundle["httpsUrl"].as_str().unwrap());
+    response(
+        Fixture::pinned_client(&f.dir)
+            .get(&https)
+            .bearer_auth(f.token()),
+        200,
+    )
+    .await;
+
+    // A CLI write before the maintenance tick must survive the rotation.
+    cli(&f.dir, &["rotate-token"]);
+    f.bundle = serde_json::from_slice(&cli(&f.dir, &["pair", "--json"])).unwrap();
+    let current = timeout(Duration::from_secs(12), async {
+        loop {
+            let status = response(f.status(), 200).await;
+            if status["certSha256Base64"] != old["certSha256Base64"] {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("certificate did not rotate while serving");
+    let doctor: Value = serde_json::from_slice(&cli(&f.dir, &["doctor"])).unwrap();
+    for report in [&current, &doctor, &wt_status(&session, f.token()).await] {
+        assert_eq!(report["deviceId"], old["deviceId"]);
+        assert_eq!(report["certSha256Base64"], current["certSha256Base64"]);
+        assert_eq!(report["certExpiresAt"], current["certExpiresAt"]);
+        assert_eq!(report["certRenewalRequired"], true);
+        assert!(
+            (12 * 86400..=13 * 86400).contains(&report["certRemainingSeconds"].as_i64().unwrap())
+        );
+    }
+    assert!(
+        f.connect(ORIGIN, false).await.is_err(),
+        "old WebTransport pin still accepted"
+    );
+    assert!(
+        f.client
+            .get(&https)
+            .bearer_auth(f.token())
+            .send()
+            .await
+            .is_err()
+    );
+    let after = response(
+        Fixture::pinned_client(&f.dir)
+            .get(&https)
+            .bearer_auth(f.token()),
+        200,
+    )
+    .await;
+    assert_eq!(after["certSha256Base64"], current["certSha256Base64"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(f.dir.path().join("state.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let fresh: Value = serde_json::from_slice(&cli(&f.dir, &["pair", "--json"])).unwrap();
+    f.bundle["certSha256Base64"] = current["certSha256Base64"].clone();
+    f.bundle["certExpiresAt"] = current["certExpiresAt"].clone();
+    assert!(f.bundle == fresh);
+    let reconnected = f.connect(ORIGIN, false).await.unwrap();
+    assert_eq!(
+        wt_status(&reconnected, f.token()).await["certRenewalRequired"],
+        false
+    );
+    assert_eq!(
+        response(f.status(), 200).await["certRenewalRequired"],
+        false
+    );
+}
+
+#[test]
+fn legacy_server_cannot_silently_keep_a_revoked_token() {
+    let dir = tempfile::tempdir().unwrap();
+    cli(&dir, &["init", "--lan-ip", "127.0.0.1"]);
+    let path = dir.path().join("state.json");
+    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let object = legacy.as_object_mut().unwrap();
+    object.remove("needs_pairing");
+    object.remove("supports_live_revocation");
+    let original = legacy.to_string();
+    std::fs::write(&path, &original).unwrap();
+
+    // The original server held state.lock but authenticated a cached token.
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("state.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let result = Command::new(BIN)
+        .args(["rotate-token", "--state-dir"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cannot reload tokens"));
+    assert!(std::fs::read_to_string(&path).unwrap() == original);
+    drop(lock);
+
+    cli(&dir, &["rotate-token"]);
+    let fresh: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(fresh["token"] != legacy["token"]);
+    for key in ["device_id", "cert", "key", "config"] {
+        assert!(fresh[key] == legacy[key]);
+    }
 }

@@ -1,6 +1,7 @@
 [package]
 name = "o4o2-drive"
 version = "0.1.0"
+authors = ["4O2 Contributors <contact@4o2.org>"]
 edition = "2024"
 rust-version = "1.89"
 description = "Local and LAN model companion for 4O2"

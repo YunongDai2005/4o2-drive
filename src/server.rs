@@ -1,6 +1,6 @@
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -11,10 +11,11 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::Value;
+use time::OffsetDateTime;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
-    sync::Semaphore,
+    sync::{Semaphore, watch},
     time::timeout,
 };
 use tokio_rustls::{
@@ -26,14 +27,14 @@ use tokio_rustls::{
 };
 use wtransport::{
     Endpoint, Identity, RecvStream, SendStream, ServerConfig,
-    endpoint::IncomingSession,
+    endpoint::{IncomingSession, endpoint_side::Server},
     tls::{Certificate, CertificateChain, PrivateKey},
 };
 
 use crate::{
     Drive, Error, WT_PATH,
     backend::Backend,
-    state::{State, Store},
+    state::{Config, State, Store},
 };
 
 const MAX_BODY: usize = 256 * 1024;
@@ -73,10 +74,10 @@ async fn handle_http(req: Request<Incoming>, drive: &Drive) -> Result<Value, Err
     if parts.headers.get_all(AUTHORIZATION).iter().count() > 1 {
         return Err(Error::Unauthorized);
     }
-    drive.authenticate(auth)?;
+    let state = drive.authenticate(auth).await?;
     let bytes = read_body(body).await?;
     match (parts.method, parts.uri.path()) {
-        (Method::GET, "/v1/status") => Ok(drive.status().await),
+        (Method::GET, "/v1/status") => drive.status(&state).await,
         (Method::POST, "/v1/run") => {
             drive
                 .run(serde_json::from_slice(&bytes).map_err(|_| Error::BadRequest)?)
@@ -90,7 +91,7 @@ async fn http(req: Request<Incoming>, drive: Arc<Drive>) -> Result<Reply, Infall
     let origin = req.headers().get(ORIGIN).cloned();
     if let Some(origin) = &origin
         && (req.headers().get_all(ORIGIN).iter().count() != 1
-            || !origin.to_str().is_ok_and(|s| drive.bundle.allows(s)))
+            || !origin.to_str().is_ok_and(|s| drive.config.allows(s)))
     {
         return Ok(reply(Err(Error::OriginDenied)));
     }
@@ -134,13 +135,17 @@ async fn serve_http(io: impl AsyncRead + AsyncWrite + Unpin, drive: Arc<Drive>) 
         .await;
 }
 
-async fn rest(listener: TcpListener, tls: Option<TlsAcceptor>, drive: Arc<Drive>) -> Result<()> {
+async fn rest(
+    listener: TcpListener,
+    tls: Option<watch::Receiver<TlsAcceptor>>,
+    drive: Arc<Drive>,
+) -> Result<()> {
     let slots = Arc::new(Semaphore::new(128));
     loop {
         let permit = slots.clone().acquire_owned().await?;
         let (stream, _) = listener.accept().await?;
         let drive = drive.clone();
-        let tls = tls.clone();
+        let tls = tls.as_ref().map(|rx| rx.borrow().clone());
         tokio::spawn(async move {
             let _permit = permit;
             if let Some(tls) = tls {
@@ -170,9 +175,9 @@ async fn dispatch(recv: RecvStream, drive: &Drive) -> Result<Value, Error> {
     let message = timeout(READ_TIMEOUT, read_request(recv))
         .await
         .map_err(|_| Error::BadRequest)??;
-    drive.authenticate(message["token"].as_str())?;
+    let state = drive.authenticate(message["token"].as_str()).await?;
     match message["op"].as_str() {
-        Some("status") => Ok(drive.status().await),
+        Some("status") => drive.status(&state).await,
         Some("run") => {
             drive
                 .run(serde_json::from_value(message).map_err(|_| Error::BadRequest)?)
@@ -190,7 +195,11 @@ async fn stream(mut send: SendStream, recv: RecvStream, drive: Arc<Drive>) {
         _ = send.stopped() => return,
         result = dispatch(recv,&drive) => result,
     };
-    let value = result.unwrap_or_else(|error| error.reply().1);
+    let value = result.unwrap_or_else(|error| {
+        let (status, mut body) = error.reply();
+        body["status"] = status.as_u16().into();
+        body
+    });
     let _ = timeout(READ_TIMEOUT, async {
         send.write_all(value.to_string().as_bytes()).await?;
         send.finish().await
@@ -210,7 +219,7 @@ async fn session(
     }
     if request
         .origin()
-        .is_some_and(|origin| !drive.bundle.allows(origin))
+        .is_some_and(|origin| !drive.config.allows(origin))
     {
         request.forbidden().await;
         return Ok(());
@@ -227,57 +236,133 @@ async fn session(
     Ok(())
 }
 
-pub async fn serve(mut state: State, store: Store, backend: Backend) -> Result<()> {
+fn identity(state: &State) -> Result<Identity> {
     let (der, key) = state.identity()?;
-    let identity = Identity::new(
+    Ok(Identity::new(
         CertificateChain::single(Certificate::from_der(der)?),
         PrivateKey::from_der_pkcs8(key),
+    ))
+}
+
+fn quic_config(config: &Config, identity: Identity) -> ServerConfig {
+    ServerConfig::builder()
+        .with_bind_address(config.wt_bind)
+        .with_identity(identity)
+        .keep_alive_interval(Some(Duration::from_secs(8)))
+        .build()
+}
+
+fn https_acceptor(c: &Config, identity: Identity) -> Result<TlsAcceptor> {
+    let mut tls = wtransport::tls::server::build_default_tls_config(identity);
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    if let (Some(cert), Some(key)) = (&c.https_cert, &c.https_key) {
+        let chain = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
+        let key = PrivateKeyDer::from_pem_file(key)?;
+        let signed = CertifiedKey::from_der(chain, key, tls.crypto_provider())?;
+        tls.cert_resolver = Arc::new(SingleCertAndKey::from(signed));
+    }
+    Ok(TlsAcceptor::from(Arc::new(tls)))
+}
+
+fn pairing_notice() {
+    eprintln!(
+        "Device certificate rotated. Run 4o2-drive pair and re-pair pinned WebTransport clients before reconnecting."
     );
+}
+
+fn maintain(
+    drive: &Drive,
+    wt: &Endpoint<Server>,
+    https: Option<&watch::Sender<TlsAcceptor>>,
+) -> Result<()> {
+    // Re-read under the same lock as pair and rotate-token. Never overwrite a
+    // newer token with the one that was current at server startup.
+    let _update = drive.store.lock_updates()?;
+    let mut state = drive.store.load()?;
+    ensure!(
+        state.device_id == drive.device_id && state.config == drive.config,
+        "device state changed during serve"
+    );
+    if !state.maintain(OffsetDateTime::now_utc())? {
+        return Ok(());
+    }
+    let leaf = identity(&state)?;
+    let tls = match https {
+        Some(tx) if state.config.https_cert.is_none() => {
+            Some((tx, https_acceptor(&state.config, leaf.clone_identity())?))
+        }
+        _ => None,
+    };
+    let quic = quic_config(&state.config, leaf);
+    // Build both configs before committing. A failed save leaves both listeners
+    // untouched. With rebind=false Quinn only swaps the handshake config.
+    drive.store.save(&state)?;
+    wt.reload_config(quic, false)?;
+    if let Some((tx, acceptor)) = tls {
+        tx.send_replace(acceptor);
+    }
+    pairing_notice();
+    Ok(())
+}
+
+pub async fn serve(
+    mut state: State,
+    store: Store,
+    update: std::fs::File,
+    backend: Backend,
+    check_interval: Duration,
+) -> Result<()> {
+    let leaf = identity(&state)?;
     let c = &mut state.config;
     let listener = TcpListener::bind(c.http_bind).await.context("HTTP bind")?;
-    let wt = Endpoint::server(
-        ServerConfig::builder()
-            .with_bind_address(c.wt_bind)
-            .with_identity(identity.clone_identity())
-            .keep_alive_interval(Some(Duration::from_secs(8)))
-            .build(),
-    )
-    .context("QUIC bind")?;
+    let wt =
+        Arc::new(Endpoint::server(quic_config(c, leaf.clone_identity())).context("QUIC bind")?);
     c.http_bind = listener.local_addr()?;
     c.wt_bind = wt.local_addr()?;
-    let https = if let Some(addr) = c.https_bind {
-        let mut tls = wtransport::tls::server::build_default_tls_config(identity);
-        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-        if let (Some(cert), Some(key)) = (&c.https_cert, &c.https_key) {
-            let chain = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
-            let key = PrivateKeyDer::from_pem_file(key)?;
-            let signed = CertifiedKey::from_der(chain, key, tls.crypto_provider())?;
-            tls.cert_resolver = Arc::new(SingleCertAndKey::from(signed));
-        }
+    let (https, reload) = if let Some(addr) = c.https_bind {
+        let (tx, rx) = watch::channel(https_acceptor(c, leaf)?);
         let listener = TcpListener::bind(addr).await.context("HTTPS bind")?;
         c.https_bind = Some(listener.local_addr()?);
-        Some((listener, TlsAcceptor::from(Arc::new(tls))))
+        (Some((listener, rx)), Some(tx))
     } else {
-        None
+        (None, None)
     };
 
+    state.supports_live_revocation = true;
     store.save(&state)?;
+    drop(update);
+    if state.needs_pairing {
+        pairing_notice();
+    }
+    let bundle = state.bundle()?;
     let drive = Arc::new(Drive {
-        bundle: state.bundle()?,
+        store,
+        device_id: state.device_id,
         backend,
         slots: Semaphore::new(state.config.max_concurrency),
+        config: state.config,
     });
     println!(
         "Listening on {} and {}{}",
-        drive.bundle.http_loopback_url,
-        drive.bundle.webtransport_url,
-        drive
-            .bundle
+        bundle.http_loopback_url,
+        bundle.webtransport_url,
+        bundle
             .https_url
             .as_ref()
             .map(|s| format!(" and {s}"))
             .unwrap_or_default()
     );
+    let maintenance = async {
+        loop {
+            tokio::time::sleep(check_interval).await;
+            let (drive, wt, reload) = (drive.clone(), wt.clone(), reload.clone());
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || maintain(&drive, &wt, reload.as_ref())).await?
+            {
+                eprintln!("Certificate maintenance failed, will retry: {error:#}");
+            }
+        }
+    };
     let http = rest(listener, None, drive.clone());
     let tls = async {
         match https {
@@ -300,6 +385,7 @@ pub async fn serve(mut state: State, store: Store, backend: Backend) -> Result<(
         }
     };
     tokio::select! {
+        result = maintenance => result,
         result = http => result,
         result = tls => result,
         result = quic => result,

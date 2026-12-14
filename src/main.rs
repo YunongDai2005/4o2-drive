@@ -22,7 +22,7 @@ use tokio::{
 
 use backend::{Backend, Kind};
 use output::Output;
-use state::{PairingBundle, Store};
+use state::{Config, State, Store};
 
 const PROTOCOL: &str = "4o2-drive.v1";
 const WT_PATH: &str = "/4o2-drive/v1";
@@ -91,8 +91,14 @@ enum Command {
     },
     /// Check the configured backend without sending prompts
     Doctor,
+    /// Revoke all existing pairings, including while serving
+    RotateToken,
     /// Start the HTTP and WebTransport listeners
-    Serve,
+    Serve {
+        /// Seconds between certificate checks (1–3600)
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        cert_check_seconds: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -161,26 +167,36 @@ struct RunRequest {
 }
 
 struct Drive {
-    bundle: PairingBundle,
+    store: Store,
+    device_id: String,
+    config: Config,
     backend: Backend,
     slots: Semaphore,
 }
 
 impl Drive {
-    fn authenticate(&self, token: Option<&str>) -> Result<(), Error> {
-        let expected = self.bundle.token.as_bytes();
-        let actual = token.unwrap_or_default().as_bytes();
-        if bool::from(expected.ct_eq(actual)) {
-            Ok(())
+    // Authenticate each request, even on an established connection. Never fall
+    // back to the startup token if the private snapshot is missing or unreadable.
+    async fn authenticate(&self, token: Option<&str>) -> Result<State, Error> {
+        let token = token.ok_or(Error::Unauthorized)?;
+        let store = self.store.clone();
+        let state = tokio::task::spawn_blocking(move || store.load())
+            .await
+            .map_err(|_| Error::Unauthorized)?
+            .map_err(|_| Error::Unauthorized)?;
+        if state.device_id == self.device_id
+            && bool::from(state.token.as_bytes().ct_eq(token.as_bytes()))
+        {
+            Ok(state)
         } else {
             Err(Error::Unauthorized)
         }
     }
 
-    async fn status(&self) -> Value {
-        json!({"ok":true,"protocol":PROTOCOL, "deviceId":self.bundle.device_id,
-            "deviceName":self.bundle.device_name,"backend":self.backend.status().await,
-            "certSha256Base64":self.bundle.cert_sha256_base64,"certExpiresAt":self.bundle.cert_expires_at})
+    async fn status(&self, state: &State) -> Result<Value, Error> {
+        state
+            .status(self.backend.status().await, OffsetDateTime::now_utc())
+            .map_err(|_| Error::Backend)
     }
 
     async fn run(&self, mut req: RunRequest) -> Result<Value, Error> {
@@ -204,7 +220,7 @@ impl Drive {
         .map_err(|_| Error::Timeout)??;
         Ok(
             json!({"ok":true,"protocol":PROTOCOL,"requestId":req.request_id,
-            "deviceId":self.bundle.device_id, "backendKind":self.backend.kind, "localVerified":local,
+            "deviceId":self.device_id, "backendKind":self.backend.kind, "localVerified":local,
             "outputText":answer.text,"outputLabel":answer.label,"outputJson":answer.json,
             "elapsedMs":start.elapsed().as_millis()}),
         )
@@ -215,14 +231,19 @@ impl Drive {
 async fn main() -> Result<()> {
     let args = Cli::parse();
     let store = Store::open(args.state_dir)?;
-    let mut state = store.load()?;
-    // Pairing a running server can select another SAN, but cannot rotate
-    // credentials or modify the allowlist behind the server's back.
-    if !store.writable
-        && let Some(ip) = args.lan_ip
-    {
-        state.advertise(ip)?;
-    }
+    let update = store.lock_updates()?;
+    let owner = store.try_own()?;
+    let offline = owner.is_some();
+    let exists = store.exists()?;
+    let mut state = if exists {
+        store.load()?
+    } else {
+        ensure!(
+            offline && !matches!(args.command, Command::RotateToken),
+            "no device state, run init first"
+        );
+        State::new()?
+    };
     let config = &mut state.config;
     let previous = config.clone();
     if let Some(name) = args.device_name {
@@ -233,9 +254,7 @@ async fn main() -> Result<()> {
             config.allowed_origins.push(origin);
         }
     }
-    if store.writable
-        && let Some(ip) = args.lan_ip
-    {
+    if offline && let Some(ip) = args.lan_ip {
         config.lan_ip = Some(ip);
     }
     if let Some(model) = args.model {
@@ -284,24 +303,57 @@ async fn main() -> Result<()> {
     if let Some(trust) = args.trust_local_compat {
         config.trust_local_compat = trust;
     }
+    if matches!(args.command, Command::RotateToken) {
+        ensure!(
+            *config == previous && args.lan_ip.is_none(),
+            "rotate-token cannot change settings"
+        );
+        ensure!(
+            offline || state.supports_live_revocation,
+            "the running server cannot reload tokens. Stop it, run rotate-token and restart with the new binary"
+        );
+        state.rotate_token()?;
+        store.save(&state)?;
+        println!("All previous tokens revoked. Run 4o2-drive pair and re-pair each trusted app.");
+        return Ok(());
+    }
     ensure!(
-        store.writable
+        offline
             || (matches!(args.command, Command::Pair { .. } | Command::Doctor)
                 && *config == previous),
         "stop serve before changing configuration"
     );
     config.validate()?;
     let backend = Backend::new(config)?;
-    if store.writable {
+    let refresh =
+        offline && (!exists || *config != previous || !matches!(args.command, Command::Doctor));
+    if refresh {
         state.refresh(OffsetDateTime::now_utc())?;
     }
-    if matches!(args.command, Command::Serve) {
-        return server::serve(state, store, backend).await;
+    if let Command::Serve { cert_check_seconds } = args.command {
+        return server::serve(
+            state,
+            store,
+            update,
+            backend,
+            Duration::from_secs(cert_check_seconds),
+        )
+        .await;
     }
-    if store.writable {
+    // An address override during serve applies only to the exported bundle.
+    let bundle = match args.lan_ip {
+        Some(ip) if !offline => state.bundle_for(ip)?,
+        _ => state.bundle()?,
+    };
+    let acknowledge = matches!(args.command, Command::Pair { .. }) && state.needs_pairing;
+    if acknowledge {
+        state.needs_pairing = false;
+    }
+    if refresh || acknowledge {
         store.save(&state)?;
     }
-    let bundle = state.bundle()?;
+    drop(update);
+    drop(owner);
     match args.command {
         Command::Init => println!(
             "Initialized {}. Use 4o2-drive pair to pair an app.",
@@ -320,20 +372,17 @@ async fn main() -> Result<()> {
             );
         }
         Command::Doctor => {
-            let status = backend.status().await;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({"deviceId":bundle.device_id,
-                "protocol":PROTOCOL,"backend":status, "certExpiresAt":bundle.cert_expires_at,
-                "httpLoopbackUrl":bundle.http_loopback_url,"httpsUrl":bundle.https_url,
-                "webtransportUrl":bundle.webtransport_url}))?
-            );
+            let mut status = state.status(backend.status().await, OffsetDateTime::now_utc())?;
+            status["httpLoopbackUrl"] = json!(bundle.http_loopback_url);
+            status["httpsUrl"] = json!(bundle.https_url);
+            status["webtransportUrl"] = json!(bundle.webtransport_url);
+            println!("{}", serde_json::to_string_pretty(&status)?);
             ensure!(
-                status["ready"] == true,
+                status["backend"]["ready"] == true,
                 "check your engine, upstream URL and model ID"
             );
         }
-        Command::Serve => unreachable!(),
+        Command::Serve { .. } | Command::RotateToken => unreachable!(),
     }
     Ok(())
 }

@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -15,15 +15,16 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use x509_parser::parse_x509_certificate;
 
 use crate::{PROTOCOL, WT_PATH, backend::Kind};
 
+const RENEW_BEFORE: i64 = 48 * 3600;
 const PREFIX: &str = "4o2drive1_";
-const DEFAULT_ORIGINS: [&str; 4] = [
+const DEFAULT_ORIGINS: [&str; 3] = [
     "https://4o2.org",
-    "https://yunongdai2005.github.io",
     "http://localhost:*",
     "http://127.0.0.1:*",
 ];
@@ -49,12 +50,6 @@ impl PairingBundle {
             "{PREFIX}{}",
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?)
         ))
-    }
-
-    pub fn allows(&self, origin: &str) -> bool {
-        self.allowed_origins
-            .iter()
-            .any(|rule| matches_origin(rule, origin))
     }
 }
 
@@ -138,6 +133,12 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn allows(&self, origin: &str) -> bool {
+        self.allowed_origins
+            .iter()
+            .any(|rule| matches_origin(rule, origin))
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.http_bind.ip().is_loopback(),
@@ -203,20 +204,40 @@ fn random<const N: usize>() -> Result<[u8; N]> {
 #[derive(Serialize, Deserialize)]
 pub struct State {
     pub config: Config,
-    device_id: String,
-    token: String,
+    pub device_id: String,
+    pub token: String,
+    #[serde(default)]
+    pub needs_pairing: bool,
+    // Every server writes a complete snapshot at startup. A legacy server
+    // omits this capability and keeps its token in memory until restarted.
+    #[serde(default)]
+    pub supports_live_revocation: bool,
     address: Ipv4Addr,
     sans: Vec<String>,
     cert: String,
     key: String,
 }
 
+fn new_token() -> Result<String> {
+    Ok(format!(
+        "drv_tok_{}",
+        URL_SAFE_NO_PAD.encode(random::<32>()?)
+    ))
+}
+
 impl State {
+    pub fn rotate_token(&mut self) -> Result<()> {
+        self.token = new_token()?;
+        Ok(())
+    }
+
     pub fn new() -> Result<Self> {
         Ok(Self {
             config: Config::default(),
             device_id: format!("drv_{:016x}", u64::from_be_bytes(random()?)),
-            token: format!("drv_tok_{}", URL_SAFE_NO_PAD.encode(random::<32>()?)),
+            token: new_token()?,
+            needs_pairing: false,
+            supports_live_revocation: false,
             address: Ipv4Addr::LOCALHOST,
             sans: Vec::new(),
             cert: String::new(),
@@ -263,14 +284,24 @@ impl State {
         }
         sans.sort();
         sans.dedup();
+        self.renew(now, sans)?;
+        Ok(())
+    }
+
+    // Keep the advertised addresses stable during a running session.
+    pub fn maintain(&mut self, now: OffsetDateTime) -> Result<bool> {
+        self.renew(now, self.sans.clone())
+    }
+
+    fn renew(&mut self, now: OffsetDateTime, sans: Vec<String>) -> Result<bool> {
         if self.sans == sans
             && self.validity().is_ok_and(|(start, end)| {
                 start <= now.unix_timestamp()
                     && end - start <= 14 * 86400
-                    && end - now.unix_timestamp() >= 48 * 3600
+                    && end - now.unix_timestamp() >= RENEW_BEFORE
             })
         {
-            return Ok(());
+            return Ok(false);
         }
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let mut params = CertificateParams::new(sans.clone())?;
@@ -280,30 +311,48 @@ impl State {
             .push(DnType::CommonName, "4O2 Drive");
         params.not_before = now - Duration::minutes(5);
         params.not_after = now + Duration::days(13);
-        self.cert = STANDARD.encode(params.self_signed(&key)?.der());
+        let leaf = params.self_signed(&key)?;
+        self.needs_pairing = !self.cert.is_empty();
+        self.cert = STANDARD.encode(leaf.der());
         self.key = STANDARD.encode(key.serialize_der());
         self.sans = sans;
-        Ok(())
+        Ok(true)
     }
 
-    pub fn advertise(&mut self, ip: Ipv4Addr) -> Result<()> {
+    fn pin(&self) -> Result<String> {
+        let der = STANDARD.decode(&self.cert)?;
+        Ok(STANDARD.encode(digest::digest(&digest::SHA256, &der)))
+    }
+
+    pub fn status(&self, backend: Value, now: OffsetDateTime) -> Result<Value> {
+        let end = self.validity()?.1;
+        let remaining = (end - now.unix_timestamp()).max(0);
+        Ok(json!({
+            "ok":true, "protocol":PROTOCOL,
+            "deviceId":self.device_id, "deviceName":self.config.device_name,
+            "backend":backend, "certSha256Base64":self.pin()?,
+            "certExpiresAt":OffsetDateTime::from_unix_timestamp(end)?.format(&Rfc3339)?,
+            "certRemainingSeconds":remaining,
+            "certRenewalRequired":self.needs_pairing || remaining < RENEW_BEFORE
+        }))
+    }
+
+    pub fn bundle(&self) -> Result<PairingBundle> {
+        self.bundle_for(self.address)
+    }
+
+    pub fn bundle_for(&self, ip: Ipv4Addr) -> Result<PairingBundle> {
         ensure!(
             self.sans.contains(&ip.to_string()),
             "stop serve before adding a new certificate address"
         );
-        self.address = ip;
-        Ok(())
-    }
-
-    pub fn bundle(&self) -> Result<PairingBundle> {
         let c = &self.config;
         let advertised = |mut addr: SocketAddr| {
             if addr.ip().is_unspecified() {
-                addr.set_ip(self.address.into());
+                addr.set_ip(ip.into());
             }
             addr
         };
-        let der = STANDARD.decode(&self.cert)?;
         Ok(PairingBundle {
             protocol: PROTOCOL.into(),
             device_id: self.device_id.clone(),
@@ -314,7 +363,7 @@ impl State {
                 None => format!("https://{}", advertised(addr)),
             }),
             webtransport_url: format!("https://{}{WT_PATH}", advertised(c.wt_bind)),
-            cert_sha256_base64: STANDARD.encode(digest::digest(&digest::SHA256, &der)),
+            cert_sha256_base64: self.pin()?,
             cert_expires_at: OffsetDateTime::from_unix_timestamp(self.validity()?.1)?
                 .format(&Rfc3339)?,
             token: self.token.clone(),
@@ -323,12 +372,12 @@ impl State {
     }
 }
 
-// A running server holds the writer lock. Pair and doctor may still read
-// its atomic snapshot, but cannot inadvertently replace its live pin.
+// state.lock reserves the listeners and configuration for one server.
+// update.lock serializes short read-modify-write transactions with the CLI.
+// Readers can always open the last atomic snapshot without taking either lock.
+#[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
-    _lock: File,
-    pub writable: bool,
 }
 
 impl Store {
@@ -347,6 +396,10 @@ impl Store {
             builder.mode(0o700);
         }
         builder.create(&dir)?;
+        Ok(Self { dir })
+    }
+
+    fn lock_file(&self, name: &str) -> Result<File> {
         let mut options = OpenOptions::new();
         options.create(true).read(true).write(true).truncate(false);
         #[cfg(unix)]
@@ -354,28 +407,30 @@ impl Store {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let lock = options.open(dir.join("state.lock"))?;
-        let writable = match lock.try_lock() {
-            Ok(()) => true,
-            Err(fs::TryLockError::WouldBlock) => false,
-            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
-        };
-        Ok(Self {
-            dir,
-            _lock: lock,
-            writable,
-        })
+        Ok(options.open(self.dir.join(name))?)
+    }
+
+    pub fn lock_updates(&self) -> Result<File> {
+        let lock = self.lock_file("update.lock")?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    pub fn try_own(&self) -> Result<Option<File>> {
+        let lock = self.lock_file("state.lock")?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(lock)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    pub fn exists(&self) -> Result<bool> {
+        Ok(self.dir.join("state.json").try_exists()?)
     }
 
     pub fn load(&self) -> Result<State> {
-        let path = self.dir.join("state.json");
-        if !path.try_exists()? {
-            if !self.writable {
-                bail!("device starting, retry shortly");
-            }
-            return State::new();
-        }
-        let file = File::open(path)?;
+        let file = File::open(self.dir.join("state.json"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -384,7 +439,7 @@ impl Store {
                 "state.json must be private (chmod 600)"
             );
         }
-        let state: State = serde_json::from_reader(file)?;
+        let state: State = serde_json::from_reader(std::io::BufReader::new(file))?;
         ensure!(
             state
                 .token
@@ -398,7 +453,6 @@ impl Store {
     }
 
     pub fn save(&self, state: &State) -> Result<()> {
-        ensure!(self.writable, "stop serve before changing configuration");
         let mut file = tempfile::Builder::new()
             .prefix(".state-")
             .tempfile_in(&self.dir)?;
@@ -482,11 +536,24 @@ mod tests {
         assert_eq!(end, now.unix_timestamp() + 13 * 86400);
         assert!(end - start <= 14 * 86400);
         let old = state.bundle().unwrap();
-        state.refresh(now + Duration::days(11)).unwrap();
+        let boundary = now + Duration::days(11);
+        let at_threshold = state.status(Value::Null, boundary).unwrap();
+        assert_eq!(at_threshold["certRemainingSeconds"], 48 * 3600);
+        assert_eq!(at_threshold["certRenewalRequired"], false);
+        let below = state
+            .status(Value::Null, boundary + Duration::seconds(1))
+            .unwrap();
+        assert_eq!(below["certRenewalRequired"], true);
+        assert_eq!(
+            state.status(Value::Null, now + Duration::days(14)).unwrap()["certRemainingSeconds"],
+            0
+        );
+        state.refresh(boundary).unwrap();
         assert!(old == state.bundle().unwrap());
         state
             .refresh(now + Duration::days(11) + Duration::seconds(1))
             .unwrap();
+        assert!(state.needs_pairing);
         let new = state.bundle().unwrap();
         assert_ne!(old.cert_sha256_base64, new.cert_sha256_base64);
         assert_eq!(old.device_id, new.device_id);
@@ -522,7 +589,7 @@ mod tests {
 
     #[test]
     fn origin_rules_are_anchored() {
-        let b = device().bundle().unwrap();
+        let b = device().config;
         for good in [
             "https://4o2.org",
             "http://localhost",
