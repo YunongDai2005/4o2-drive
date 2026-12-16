@@ -1,31 +1,23 @@
 #![forbid(unsafe_code)]
 mod backend;
 mod cli;
-mod completion;
-mod frame;
-mod output;
 mod server;
 mod state;
 
 use anyhow::{Result, ensure};
 use cli::{Cli, Command};
 use hyper::{StatusCode, body::Bytes};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{borrow::Cow, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
-use tokio::{
-    sync::Semaphore,
-    time::{Instant, timeout},
-};
+use tokio::sync::Semaphore;
 
-use backend::{Backend, Kind};
-use output::Output;
+use backend::Backend;
 use state::{Config, State, Store};
 
-const PROTOCOL: &str = "4o2-drive.v1";
-const WT_PATH: &str = "/4o2-drive/v1";
+const PROTOCOL: &str = "4o2-drive.v2";
+const WT_PATH: &str = "/4o2-drive/v2";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Error {
@@ -33,7 +25,7 @@ enum Error {
     Unauthorized,
     BadRequest,
     CloudBlocked,
-    InvalidOutput,
+    Busy,
     Backend,
     Timeout,
     NotFound,
@@ -58,11 +50,7 @@ impl Error {
                 "cloud_model_blocked",
                 "Local execution cannot be verified",
             ),
-            Self::InvalidOutput => (
-                S::UNPROCESSABLE_ENTITY,
-                "invalid_output",
-                "Output did not meet the contract",
-            ),
+            Self::Busy => (S::TOO_MANY_REQUESTS, "busy", "All slots in use"),
             Self::Backend => (
                 S::BAD_GATEWAY,
                 "backend_unavailable",
@@ -78,47 +66,12 @@ impl Error {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RunRequest {
-    request_id: String,
-    task_id: String,
-    revision: u64,
-    system_prompt: String,
-    input: String,
-    max_tokens: u32,
-    output: Output,
-    budget_ms: i64,
-    require_local_only: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Header<'a> {
-    ok: bool,
-    protocol: &'static str,
-    request_id: &'a str,
-    device_id: &'a str,
-    backend_kind: Kind,
-    local_verified: bool,
-}
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Success<'a> {
-    #[serde(flatten)]
-    header: Header<'a>,
-    output_text: &'a str,
-    output_label: Option<&'a str>,
-    output_json: Option<Value>,
-    elapsed_ms: u128,
-}
-
 struct Drive {
     store: Arc<Store>,
     device_id: String,
     config: Config,
     backend: Backend,
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
 }
 
 impl Drive {
@@ -132,6 +85,7 @@ impl Drive {
             .map_err(|_| Error::Unauthorized)?
             .map_err(|_| Error::Unauthorized)?;
         if state.device_id == self.device_id
+            && state.config == self.config
             && bool::from(state.token.as_bytes().ct_eq(token.as_bytes()))
         {
             Ok(state)
@@ -145,68 +99,6 @@ impl Drive {
             .status(self.backend.status().await, OffsetDateTime::now_utc())
             .map_err(|_| Error::Backend)?;
         Ok(Bytes::from(value.to_string()))
-    }
-
-    async fn run(&self, mut req: RunRequest) -> Result<Bytes, Error> {
-        let start = Instant::now();
-        if req.request_id.is_empty()
-            || req.task_id.is_empty()
-            || req.revision == 0
-            || req.max_tokens == 0
-        {
-            return Err(Error::BadRequest);
-        }
-        let budget = Duration::from_millis(req.budget_ms.clamp(250, 30000) as u64);
-        // Keep admission, metadata checks and generation in this request's
-        // future. Cancellation drops both the permit and upstream I/O.
-        timeout(budget, async {
-            let permit = self.slots.acquire().await.map_err(|_| Error::Backend)?;
-            req.output.check()?;
-            let (frame, local) = self.backend.run(&mut req).await?;
-            let header = Header {
-                ok: true,
-                protocol: PROTOCOL,
-                request_id: &req.request_id,
-                device_id: &self.device_id,
-                backend_kind: self.backend.kind,
-                local_verified: local,
-            };
-            let (content, span) = frame.content(self.backend.kind)?;
-            let decoded;
-            let answer = match content {
-                Cow::Owned(text) => {
-                    // Do not retain the escaped envelope during validation
-                    // and serialization of the already decoded answer.
-                    drop(frame);
-                    decoded = text;
-                    req.output.validate(&decoded)?
-                }
-                Cow::Borrowed(text) => {
-                    let answer = req.output.validate(text)?;
-                    if matches!(req.output, Output::Text)
-                        && let Some(range) = span
-                    {
-                        drop(permit);
-                        return header.wrap_text(frame, range, start.elapsed().as_millis());
-                    }
-                    answer
-                }
-            };
-            drop(permit);
-            let elapsed_ms = start.elapsed().as_millis();
-            let reply = Success {
-                header,
-                output_text: answer.text,
-                output_label: answer.label,
-                output_json: answer.json,
-                elapsed_ms,
-            };
-            let mut bytes = Vec::with_capacity(reply.output_text.len() + 256);
-            serde_json::to_writer(&mut bytes, &reply).map_err(|_| Error::Backend)?;
-            Ok(Bytes::from(bytes))
-        })
-        .await
-        .map_err(|_| Error::Timeout)?
     }
 }
 
@@ -379,26 +271,4 @@ fn main() -> Result<()> {
         Command::Serve { .. } | Command::RotateToken => unreachable!(),
     }
     Ok(())
-}
-
-impl Header<'_> {
-    fn wrap_text(
-        &self,
-        frame: frame::Frame,
-        range: frame::Quoted,
-        elapsed_ms: u128,
-    ) -> Result<Bytes, Error> {
-        let mut envelope = Vec::with_capacity(256);
-        serde_json::to_writer(&mut envelope, self).map_err(|_| Error::Backend)?;
-        if envelope.pop() != Some(b'}') {
-            return Err(Error::Backend);
-        }
-        envelope.extend_from_slice(br#","outputText":"#);
-        let split = envelope.len();
-        envelope.extend_from_slice(br#","outputLabel":null,"outputJson":null,"elapsedMs":"#);
-        serde_json::to_writer(&mut envelope, &elapsed_ms).map_err(|_| Error::Backend)?;
-        envelope.push(b'}');
-        let (head, tail) = envelope.split_at(split);
-        Ok(frame.wrap(range, head, tail))
-    }
 }

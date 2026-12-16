@@ -1,4 +1,4 @@
-//! The v1 CLI has only five commands and long options. Keep OS-native path
+//! The CLI has only five commands and long options. Keep OS-native path
 //! values and split flags with clap_lex, without constructing a command tree.
 use clap_lex::RawArgs;
 use std::{
@@ -132,6 +132,7 @@ impl Cli {
             "backend" => {
                 self.backend = Some(match value.to_str()? {
                     "ollama" => Kind::Ollama,
+                    "raw" => Kind::Raw,
                     "openai-compat" => Kind::OpenaiCompat,
                     _ => return None,
                 })

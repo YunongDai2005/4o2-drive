@@ -1,36 +1,31 @@
-use std::{
-    net::IpAddr,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-    time::Duration,
-};
-
 use anyhow::{Result, ensure};
-use http_body_util::Full;
-use hyper::{
-    Request, Uri,
-    body::Bytes,
-    header::{ACCEPT, CONTENT_TYPE, HeaderValue},
-};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder, MaybeHttpsStream};
+use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};
+use hyper::{Request, Uri, body::Bytes, header::CONTENT_TYPE};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
-    rt::{TokioExecutor, TokioTimer},
+    rt::TokioExecutor,
 };
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Value, json};
-use tokio::{sync::Mutex, time::Instant};
-use tower::{Service, ServiceExt};
+use std::{net::IpAddr, time::Duration};
 use url::Url;
 
-use crate::{Error, RunRequest, frame::Frame, output::Output, state::Config};
+use crate::{Error, state::Config};
+
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub type Body = UnsyncBoxBody<Bytes, std::io::Error>;
+pub fn full(data: impl Into<Bytes>) -> Body {
+    Full::new(data.into())
+        .map_err(|e| match e {})
+        .boxed_unsync()
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
     Ollama,
     OpenaiCompat,
+    Raw,
 }
 
 impl Kind {
@@ -38,243 +33,211 @@ impl Kind {
         match self {
             Self::Ollama => "http://127.0.0.1:11434",
             Self::OpenaiCompat => "http://127.0.0.1:8080",
+            Self::Raw => "http://127.0.0.1:8080/bytes",
         }
     }
 }
 
-type Socket = <HttpsConnector<HttpConnector> as Service<Uri>>::Response;
-type ModelClient = Client<ModelConnector, Full<Bytes>>;
-const CONNECT: Duration = Duration::from_secs(3);
-
-enum Dialer {
-    Plain(HttpConnector),
-    Tls(HttpsConnector<HttpConnector>),
+// Skip model cards, templates and parameter arrays when reading metadata.
+#[derive(Deserialize)]
+struct Probe {
+    error: Option<IgnoredAny>,
+    details: Option<IgnoredAny>,
+    remote_host: Option<String>,
+    remote_model: Option<String>,
+    data: Option<Vec<Model>>,
 }
-
-// The pool clones this handle for each checkout. Allocate a timed connection
-// future only when it actually needs a new socket.
-#[derive(Clone)]
-struct ModelConnector(Arc<Dialer>);
-
-impl Service<Uri> for ModelConnector {
-    type Response = Socket;
-    type Error = tower::BoxError;
-    type Future = Pin<Box<dyn Future<Output = Result<Socket, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        // Each dial awaits readiness on its own connector via oneshot.
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, uri: Uri) -> Self::Future {
-        let dialer = self.0.clone();
-        Box::pin(async move {
-            tokio::time::timeout(CONNECT, async {
-                match dialer.as_ref() {
-                    Dialer::Plain(http) => {
-                        Ok(MaybeHttpsStream::Http(http.clone().oneshot(uri).await?))
-                    }
-                    Dialer::Tls(https) => https.clone().oneshot(uri).await,
-                }
-            })
-            .await?
-        })
-    }
+#[derive(Deserialize)]
+struct Model {
+    id: String,
 }
 
 pub struct Backend {
-    client: ModelClient,
-    metadata_uri: Uri,
-    chat_uri: Uri,
-    pub kind: Kind,
+    client: Client<HttpConnector, Body>,
+    kind: Kind,
+    endpoint: Uri,
+    metadata: Uri,
     model: String,
-    local_candidate: bool,
-    trust_local_compat: bool,
-    // One configured model per process. Never cache failed probes.
-    show: Mutex<Option<(Instant, bool)>>,
+    trusted: bool,
 }
 
-fn cloud_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.contains(":cloud") || name.contains("-cloud")
-}
-
-fn remote_model(show: &Value) -> bool {
-    ["remote_host", "remote_model"]
-        .iter()
-        .any(|field| match &show[field] {
-            Value::Null => false,
-            Value::String(value) => !value.is_empty(),
-            _ => true,
-        })
-}
-
-// Same HTTP/1 pool, WebPKI trust roots, TLS 1.2/1.3 and connection deadline.
-// Hyper has no ambient proxy discovery, redirects, or request replay middleware.
-fn model_client(https: bool) -> ModelClient {
-    let mut http = HttpConnector::new();
-
-    http.enforce_http(false);
-    http.set_nodelay(true);
-    http.set_connect_timeout(Some(CONNECT));
-    http.set_keepalive(Some(Duration::from_secs(15)));
-    http.set_keepalive_interval(Some(Duration::from_secs(15)));
-    http.set_keepalive_retries(Some(3));
-    let connector = if https {
-        let tls = HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_only()
-            .enable_http1()
-            .wrap_connector(http);
-        Dialer::Tls(tls)
-    } else {
-        http.enforce_http(true);
-        Dialer::Plain(http)
-    };
-    Client::builder(TokioExecutor::new())
-        .timer(TokioTimer::new())
-        .pool_timer(TokioTimer::new())
-        .pool_idle_timeout(Duration::from_secs(90))
-        .build(ModelConnector(Arc::new(connector)))
-}
-
-// Emit the two wire formats from borrowed fields. Neither the prompt nor a
-// caller-supplied schema is cloned into a second JSON tree.
-struct Chat<'a>(&'a Backend, &'a RunRequest);
-
-impl Serialize for Chat<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Message<'a> {
-            role: &'static str,
-            content: &'a str,
-        }
-        #[derive(Serialize)]
-        struct Options {
-            temperature: f32,
-            num_predict: u32,
-        }
-        #[derive(Serialize)]
-        #[serde(tag = "type", rename_all = "snake_case")]
-        enum Format<'a> {
-            JsonObject,
-            JsonSchema { json_schema: Schema<'a> },
-        }
-        #[derive(Serialize)]
-        struct Schema<'a> {
-            name: &'static str,
-            schema: crate::output::WireSchema<'a>,
-            strict: bool,
-        }
-
-        let Self(backend, req) = self;
-        let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("model", &backend.model)?;
-        map.serialize_entry("stream", &false)?;
-        map.serialize_entry(
-            "messages",
-            &[
-                Message {
-                    role: "system",
-                    content: &req.system_prompt,
-                },
-                Message {
-                    role: "user",
-                    content: &req.input,
-                },
-            ],
-        )?;
-        let object = matches!(req.output, Output::JsonObject);
-        let schema = req.output.schema();
-        match backend.kind {
-            Kind::Ollama => {
-                map.serialize_entry(
-                    "options",
-                    &Options {
-                        temperature: 0.0,
-                        num_predict: req.max_tokens,
-                    },
-                )?;
-                map.serialize_entry("truncate", &false)?;
-                if let Some(schema) = schema {
-                    map.serialize_entry("format", &schema)?;
-                } else if object {
-                    map.serialize_entry("format", "json")?;
-                }
-            }
-            Kind::OpenaiCompat => {
-                map.serialize_entry("temperature", &0.0)?;
-                map.serialize_entry("max_tokens", &req.max_tokens)?;
-                if let Some(schema) = schema {
-                    let format = Format::JsonSchema {
-                        json_schema: Schema {
-                            name: "answer",
-                            schema,
-                            strict: true,
-                        },
-                    };
-                    map.serialize_entry("response_format", &format)?;
-                } else if object {
-                    map.serialize_entry("response_format", &Format::JsonObject)?;
-                }
-            }
-        }
-        map.end()
-    }
+fn local_name(model: &str) -> bool {
+    let name = model.to_ascii_lowercase();
+    !name.contains(":cloud") && !name.contains("-cloud")
 }
 
 impl Backend {
     pub fn new(config: &Config) -> Result<Self> {
-        let url = Url::parse(&config.upstream_url)?;
+        let mut url = Url::parse(&config.upstream_url)?;
+        if url.host_str() == Some("localhost") {
+            url.set_host(Some("127.0.0.1"))?;
+        }
+        let ip: IpAddr = url
+            .host_str()
+            .unwrap_or_default()
+            .trim_matches(['[', ']'])
+            .parse()?;
         ensure!(
-            matches!(url.scheme(), "http" | "https")
-                && url.host_str().is_some()
+            ip.is_loopback()
+                && url.scheme() == "http"
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.query().is_none()
                 && url.fragment().is_none(),
-            "expected an HTTP(S) upstream base URL"
+            "expected a loopback HTTP engine URL"
         );
-        let host = url.host_str().unwrap().trim_matches(['[', ']']);
-        let loopback =
-            host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
         ensure!(
             !config.trust_local_compat
-                || (loopback && config.backend == Kind::OpenaiCompat && !cloud_name(&config.model)),
-            "--trust-local-compat requires a loopback OpenAI-compatible service and a non-cloud model"
+                || (config.backend == Kind::OpenaiCompat && local_name(&config.model)),
+            "trust requires a local compatible model"
         );
-        let mut base = url.as_str().trim_end_matches('/');
-        if config.backend == Kind::OpenaiCompat {
-            base = base.strip_suffix("/v1").unwrap_or(base);
-        }
-        let (metadata, chat) = match config.backend {
-            Kind::Ollama => ("/api/show", "/api/chat"),
-            Kind::OpenaiCompat => ("/v1/models", "/v1/chat/completions"),
+        let base = url.as_str().trim_end_matches('/');
+        let (metadata, endpoint) = match config.backend {
+            Kind::Raw => (url.as_str().to_owned(), url.as_str().to_owned()),
+            Kind::Ollama => (format!("{base}/api/show"), format!("{base}/api/chat")),
+            Kind::OpenaiCompat => {
+                // These are engine endpoints. They are never served by Drive.
+                let base = base.strip_suffix("/v1").unwrap_or(base);
+                (
+                    format!("{base}/v1/models"),
+                    format!("{base}/v1/chat/completions"),
+                )
+            }
         };
+        let mut connector = HttpConnector::new();
+        connector.set_connect_timeout(Some(Duration::from_secs(3)));
+        connector.set_nodelay(true);
+        let client = Client::builder(TokioExecutor::new())
+            .retry_canceled_requests(false)
+            .build(connector);
         Ok(Self {
-            client: model_client(url.scheme() == "https"),
-            metadata_uri: format!("{base}{metadata}").parse()?,
-            chat_uri: format!("{base}{chat}").parse()?,
+            client,
             kind: config.backend,
+            endpoint: endpoint.parse()?,
+            metadata: metadata.parse()?,
             model: config.model.clone(),
-            local_candidate: loopback && !cloud_name(&config.model),
-            trust_local_compat: config.trust_local_compat,
-            show: Mutex::new(None),
+            trusted: config.trust_local_compat,
         })
     }
 
-    async fn request(&self, uri: &Uri, body: Option<Vec<u8>>) -> Result<Frame, Error> {
-        const MAX: usize = 4 * 1024 * 1024;
-        let request = match body {
-            Some(body) => Request::post(uri)
-                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-                .header(ACCEPT, HeaderValue::from_static("*/*"))
-                .body(Full::new(Bytes::from(body))),
-            None => Request::get(uri)
-                .header(ACCEPT, HeaderValue::from_static("*/*"))
-                .body(Full::default()),
+    async fn probe(&self) -> Result<bool, Error> {
+        let request = match self.kind {
+            Kind::Raw => {
+                // A raw service has no shared discovery protocol. Test only the
+                // configured local socket, without submitting a sample job.
+                let host = self.endpoint.host().ok_or(Error::Backend)?;
+                let ip: IpAddr = host
+                    .trim_matches(['[', ']'])
+                    .parse()
+                    .map_err(|_| Error::Backend)?;
+                tokio::net::TcpStream::connect((ip, self.endpoint.port_u16().unwrap_or(80)))
+                    .await
+                    .map_err(|_| Error::Backend)?;
+                return Ok(true);
+            }
+            Kind::Ollama => Request::post(&self.metadata)
+                .header(CONTENT_TYPE, "application/json")
+                .body(full(json!({"model":self.model}).to_string())),
+            Kind::OpenaiCompat => Request::get(&self.metadata).body(full(Bytes::new())),
         }
         .map_err(|_| Error::Backend)?;
+        let r = self
+            .client
+            .request(request)
+            .await
+            .map_err(|_| Error::Backend)?;
+        if !r.status().is_success() {
+            return Err(Error::Backend);
+        }
+        let data = Limited::new(r.into_body(), 1024 * 1024)
+            .collect()
+            .await
+            .map_err(|_| Error::Backend)?
+            .to_bytes();
+        if !data.trim_ascii_start().starts_with(b"{") {
+            return Err(Error::Backend);
+        }
+        let info: Probe = serde_json::from_slice(&data).map_err(|_| Error::Backend)?;
+        if info.error.is_some() {
+            return Err(Error::Backend);
+        }
+        if self.kind == Kind::Ollama {
+            return Ok(info.details.is_some()
+                && local_name(&self.model)
+                && info.remote_host.is_none_or(|s| s.is_empty())
+                && info.remote_model.is_none_or(|s| s.is_empty()));
+        }
+        if !info
+            .data
+            .is_some_and(|list| list.iter().any(|m| m.id == self.model))
+        {
+            return Err(Error::Backend);
+        }
+        Ok(self.trusted)
+    }
+
+    pub async fn status(&self) -> Value {
+        let check = tokio::time::timeout(Duration::from_secs(3), self.probe())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        json!({"kind":self.kind,"ready":check==Some(true),"capability":if self.kind==Kind::Raw{"bytes"}else{"text"},
+            "localVerified":self.kind==Kind::Ollama && check==Some(true),"probe":true})
+    }
+
+    // Only text needs an adapter. Raw calls never enter a JSON parser.
+    async fn text(&self, body: Body) -> Result<Body, Error> {
+        let data = Limited::new(body, 65536)
+            .collect()
+            .await
+            .map_err(|_| Error::BadRequest)?
+            .to_bytes();
+        let (task, input): (String, String) =
+            serde_json::from_slice(&data).map_err(|_| Error::BadRequest)?;
+        if task.trim().is_empty() || input.trim().is_empty() {
+            return Err(Error::BadRequest);
+        }
+        let mut request = json!({"model":self.model,"stream":true,"messages":[
+            {"role":"system","content":task},{"role":"user","content":input}]});
+        if self.kind == Kind::Ollama {
+            request["options"] = json!({"num_predict":512});
+            request["truncate"] = json!(false);
+        } else {
+            request["max_tokens"] = json!(512);
+            request["store"] = json!(false);
+        }
+        Ok(full(request.to_string()))
+    }
+
+    pub async fn open(&self, raw: bool, body: Body) -> Result<(u8, Body), Error> {
+        if (self.kind == Kind::Raw) != raw {
+            return Err(Error::NotFound);
+        }
+        let (body, mime, tag, limit) = if raw {
+            (
+                Limited::new(body, 512 << 20)
+                    .map_err(std::io::Error::other)
+                    .boxed_unsync(),
+                "application/octet-stream",
+                0,
+                512 << 20,
+            )
+        } else {
+            let body = self.text(body).await?;
+            if !self.probe().await? {
+                return Err(Error::CloudBlocked);
+            }
+            (
+                body,
+                "application/json",
+                if self.kind == Kind::Ollama { 2 } else { 1 },
+                1 << 20,
+            )
+        };
+        let request = Request::post(&self.endpoint)
+            .header(CONTENT_TYPE, mime)
+            .body(body)
+            .map_err(|_| Error::Backend)?;
         let response = self
             .client
             .request(request)
@@ -283,77 +246,11 @@ impl Backend {
         if !response.status().is_success() {
             return Err(Error::Backend);
         }
-        Frame::http(response.into_body(), MAX, true)
-            .await
-            .map_err(|_| Error::Backend)
-    }
-
-    async fn metadata(&self, body: Option<Vec<u8>>) -> Result<Value, Error> {
-        let frame = self.request(&self.metadata_uri, body).await?;
-        crate::completion::object(frame.bytes())
-    }
-
-    async fn probe(&self) -> Result<bool, Error> {
-        match self.kind {
-            Kind::Ollama => {
-                let mut cache = self.show.lock().await;
-                if let Some((at, verified)) = *cache
-                    && at.elapsed() < Duration::from_secs(15)
-                {
-                    return Ok(verified);
-                }
-                let body =
-                    serde_json::to_vec(&json!({"model":self.model})).map_err(|_| Error::Backend)?;
-                let info = self.metadata(Some(body)).await?;
-                let verified = self.local_candidate && !remote_model(&info);
-                *cache = Some((Instant::now(), verified));
-                Ok(verified)
-            }
-            Kind::OpenaiCompat => {
-                let models = self.metadata(None).await?;
-                if !models["data"]
-                    .as_array()
-                    .is_some_and(|list| list.iter().any(|v| v["id"] == self.model))
-                {
-                    return Err(Error::Backend);
-                }
-                Ok(self.trust_local_compat)
-            }
-        }
-    }
-
-    pub async fn status(&self) -> Value {
-        let result = tokio::time::timeout(Duration::from_secs(3), self.probe())
-            .await
-            .ok()
-            .and_then(Result::ok);
-        // A llama-server model ID may be a local filesystem path.
-        let model = self.model.rsplit(['/', '\\']).next().unwrap_or_default();
-        json!({"kind":self.kind, "ready":result.is_some(), "defaultModel":model,
-            "localVerified":result.unwrap_or(false), "modalities":["text"]})
-    }
-
-    pub async fn run(&self, req: &mut RunRequest) -> Result<(Frame, bool), Error> {
-        if req.require_local_only
-            && (!self.local_candidate
-                || (self.kind == Kind::OpenaiCompat && !self.trust_local_compat))
-        {
-            return Err(Error::CloudBlocked);
-        }
-        let local = match self.kind {
-            _ if req.require_local_only => self.probe().await?,
-            Kind::Ollama => self.probe().await.unwrap_or(false),
-            Kind::OpenaiCompat => self.trust_local_compat,
-        };
-        if req.require_local_only && !local {
-            return Err(Error::CloudBlocked);
-        }
-
-        let mut bytes = Vec::with_capacity(req.input.len() + req.system_prompt.len() + 256);
-        serde_json::to_writer(&mut bytes, &Chat(self, req)).map_err(|_| Error::Backend)?;
-        req.input = String::new();
-        req.system_prompt = String::new();
-        let frame = self.request(&self.chat_uri, Some(bytes)).await?;
-        Ok((frame, local))
+        Ok((
+            tag,
+            Limited::new(response.into_body(), limit)
+                .map_err(std::io::Error::other)
+                .boxed_unsync(),
+        ))
     }
 }

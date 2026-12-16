@@ -9,8 +9,9 @@
       --model <MODEL>
 
       --backend <BACKEND>
-          [possible values: ollama, openai-compat]
+          [possible values: ollama, openai-compat, raw]
       --upstream-url <UPSTREAM_URL>
+          Loopback engine base URL, or the exact POST URL for raw bytes
 
       --http-bind <HTTP_BIND>
           Loopback HTTP address (initially 127.0.0.1:14402)

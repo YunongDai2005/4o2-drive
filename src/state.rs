@@ -23,7 +23,7 @@ use x509_parser::parse_x509_certificate;
 use crate::{PROTOCOL, WT_PATH, backend::Kind};
 
 const RENEW_BEFORE: i64 = 48 * 3600;
-const PREFIX: &str = "4o2drive1_";
+const PREFIX: &str = "4o2drive2_";
 const DEFAULT_ORIGINS: [&str; 3] = [
     "https://4o2.org",
     "http://localhost:*",
@@ -612,19 +612,19 @@ mod tests {
                 .len(),
             32
         );
-        assert_eq!(b.webtransport_url, "https://192.168.0.9:14403/4o2-drive/v1");
+        assert_eq!(b.webtransport_url, "https://192.168.0.9:14403/4o2-drive/v2");
         assert_eq!(b.http_loopback_url, "http://127.0.0.1:14402");
         assert!(b.https_url.is_none());
         assert_eq!(b.allowed_origins, DEFAULT_ORIGINS);
         let code = b.code().unwrap();
         assert!(!code.contains(['+', '/', '=']));
         let bytes = URL_SAFE_NO_PAD
-            .decode(code.strip_prefix("4o2drive1_").unwrap())
+            .decode(code.strip_prefix("4o2drive2_").unwrap())
             .unwrap();
         assert!(bytes == serde_json::to_vec(&b).unwrap());
         assert!(b == parse_pairing_code(&code).unwrap());
         assert!(parse_pairing_code(&code[1..]).is_err());
-        assert!(parse_pairing_code("4o2drive1_???").is_err());
+        assert!(parse_pairing_code("4o2drive2_???").is_err());
     }
 
     #[test]

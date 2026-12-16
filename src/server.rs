@@ -1,23 +1,22 @@
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use http_body_util::Full;
+use futures_util::stream::try_unfold;
+use http_body_util::{BodyExt, StreamBody};
 use hyper::{
     Method, Request, Response, StatusCode,
-    body::{Bytes, Incoming},
+    body::{Frame, Incoming},
     header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue, ORIGIN, VARY},
     server::conn::http1,
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use serde::Deserialize;
-use serde_json::Value;
 use time::OffsetDateTime;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
     sync::{Semaphore, watch},
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_rustls::{
     TlsAcceptor,
@@ -34,60 +33,95 @@ use wtransport::{
 
 use crate::{
     Drive, Error, WT_PATH,
-    backend::Backend,
-    frame::Frame,
+    backend::{Backend, Body, BoxError, full},
     state::{Config, State, Store},
 };
 
-const MAX_BODY: usize = 256 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
-type Reply = Response<Full<Bytes>>;
+const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+type Reply = Response<Body>;
+type Output = (u8, Body);
+const MIME: [&str; 4] = [
+    "application/octet-stream",
+    "text/event-stream",
+    "application/x-ndjson",
+    "application/json",
+];
 
-fn reply(result: Result<Bytes, Error>) -> Reply {
-    let (status, value) = match result {
-        Ok(value) => (StatusCode::OK, value),
+fn reply(result: Result<Output, Error>) -> Reply {
+    let (status, (tag, body)) = match result {
+        Ok(output) => (StatusCode::OK, output),
         Err(error) => {
             let (status, body) = error.reply();
-            (status, Bytes::from(body.to_string()))
+            (status, (3, full(body.to_string())))
         }
     };
     Response::builder()
         .status(status)
-        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-        .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
-        .body(Full::new(value))
+        .header(CONTENT_TYPE, MIME[tag as usize])
+        .header(CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(body)
         .unwrap()
 }
 
-async fn read_body(body: Incoming) -> Result<Frame, Error> {
-    timeout(READ_TIMEOUT, Frame::http(body, MAX_BODY, false))
+// HTTP and QUIC share admission. The permit follows the response body, so
+// even a slow reader occupies just one slot and cannot queue more upstream work.
+async fn invoke(drive: &Drive, token: Option<&str>, code: u8, body: Body) -> Result<Output, Error> {
+    let state = drive.authenticate(token).await?;
+    if code == 0 {
+        return Ok((3, full(drive.status(&state).await?)));
+    }
+    if !matches!(code, 1 | 2) {
+        return Err(Error::NotFound);
+    }
+    drop(state);
+    let permit = drive
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::Busy)?;
+    let deadline = Instant::now() + CALL_TIMEOUT;
+    let (tag, stream) = timeout_at(deadline, drive.backend.open(code == 2, body))
         .await
-        .map_err(|_| Error::BadRequest)?
-        .map_err(|_| Error::BadRequest)
+        .map_err(|_| Error::Timeout)??;
+    Ok((tag, guard(stream, permit, deadline)))
 }
 
-async fn handle_http(req: Request<Incoming>, drive: &Drive) -> Result<Bytes, Error> {
+fn guard(stream: Body, permit: tokio::sync::OwnedSemaphorePermit, deadline: Instant) -> Body {
+    let guarded = try_unfold((stream, permit), move |(mut stream, permit)| async move {
+        let next = timeout_at(deadline, stream.frame()).await?.transpose()?;
+        Ok::<_, std::io::Error>(next.map(|frame| (frame, (stream, permit))))
+    });
+    StreamBody::new(guarded).boxed_unsync()
+}
+
+async fn handle_http(req: Request<Incoming>, drive: &Drive) -> Result<Output, Error> {
     let (parts, body) = req.into_parts();
+    if parts.headers.get_all(AUTHORIZATION).iter().count() != 1 {
+        return Err(Error::Unauthorized);
+    }
     let auth = parts
         .headers
         .get(AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    if parts.headers.get_all(AUTHORIZATION).iter().count() > 1 {
-        return Err(Error::Unauthorized);
+        .and_then(|h| h.strip_prefix("Bearer "));
+    if parts.uri.query().is_some() {
+        return Err(Error::BadRequest);
     }
-    let state = drive.authenticate(auth).await?;
-    let frame = read_body(body).await?;
-    match (parts.method, parts.uri.path()) {
-        (Method::GET, "/v1/status") => drive.status(&state).await,
-        (Method::POST, "/v1/run") => {
-            drop(state);
-            let job = serde_json::from_slice(frame.bytes()).map_err(|_| Error::BadRequest)?;
-            drop(frame);
-            drive.run(job).await
-        }
-        _ => Err(Error::NotFound),
-    }
+    let code = match (parts.method, parts.uri.path()) {
+        (Method::GET, "/v2/status") => 0,
+        (Method::POST, "/v2/invoke/text") => 1,
+        (Method::POST, "/v2/invoke/bytes") => 2,
+        _ => return Err(Error::NotFound),
+    };
+    invoke(
+        drive,
+        auth,
+        code,
+        body.map_err(std::io::Error::other).boxed_unsync(),
+    )
+    .await
 }
 
 async fn http(req: Request<Incoming>, drive: Arc<Drive>) -> Result<Reply, Infallible> {
@@ -99,19 +133,16 @@ async fn http(req: Request<Incoming>, drive: Arc<Drive>) -> Result<Reply, Infall
         return Ok(reply(Err(Error::OriginDenied)));
     }
     let mut response = if req.method() == Method::OPTIONS {
-        if let Err(error) = read_body(req.into_body()).await {
-            return Ok(reply(Err(error)));
-        }
         Response::builder()
             .status(StatusCode::NO_CONTENT)
             .header("access-control-allow-methods", "GET, POST, OPTIONS")
             .header(
                 "access-control-allow-headers",
-                "Authorization, Content-Type",
+                "Authorization, Content-Type, Idempotency-Key",
             )
             .header("access-control-allow-private-network", "true")
             .header("access-control-max-age", "600")
-            .body(Full::default())
+            .body(full(""))
             .unwrap()
     } else {
         reply(handle_http(req, &drive).await)
@@ -167,104 +198,76 @@ async fn rest(
     }
 }
 
-// Accept only the exact object form on this path. Additional fields,
-// duplicates or type errors go through the fully checked v1 Value path.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WireRun {
-    token: String,
-    op: String,
-    request_id: String,
-    task_id: String,
-    revision: u64,
-    system_prompt: String,
-    input: String,
-    max_tokens: u32,
-    output: crate::output::Output,
-    budget_ms: i64,
-    require_local_only: bool,
-}
-
-impl WireRun {
-    fn job(self) -> crate::RunRequest {
-        crate::RunRequest {
-            request_id: self.request_id,
-            task_id: self.task_id,
-            revision: self.revision,
-            system_prompt: self.system_prompt,
-            input: self.input,
-            max_tokens: self.max_tokens,
-            output: self.output,
-            budget_ms: self.budget_ms,
-            require_local_only: self.require_local_only,
-        }
-    }
-}
-
-async fn read_request(mut recv: RecvStream) -> Result<Frame, Error> {
-    let mut frame = Frame::default();
-    while let Some(chunk) = recv
-        .quic_stream_mut()
-        .read_chunk(MAX_BODY + 1, true)
+// One stream per call. The first byte selects status, text or the pinned
+// byte endpoint. Exactly 51 ASCII bytes authenticate this stream. FIN ends
+// the opaque payload. No body-length allocation or per-chunk framing.
+async fn dispatch(mut recv: RecvStream, drive: &Drive) -> Result<Output, Error> {
+    let mut head = [0; 52];
+    timeout(READ_TIMEOUT, recv.read_exact(&mut head))
         .await
-        .map_err(|_| Error::BadRequest)?
-    {
-        frame
-            .push(chunk.bytes, MAX_BODY, 0)
-            .map_err(|_| Error::BadRequest)?;
-    }
-    Ok(frame)
-}
-
-async fn dispatch(recv: RecvStream, drive: &Drive) -> Result<Bytes, Error> {
-    let frame = timeout(READ_TIMEOUT, read_request(recv))
-        .await
-        .map_err(|_| Error::BadRequest)??;
-    // A normal call never builds a serde_json::Value tree for the envelope.
-    // For status, duplicate fields and ill-typed jobs retain v1's semantics:
-    // parse the full JSON, authenticate, then check operation and job fields.
-    if frame.bytes().iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
-        && let Ok(run) = serde_json::from_slice::<WireRun>(frame.bytes())
-        && run.op == "run"
-    {
-        drop(frame);
-        drive.authenticate(Some(&run.token)).await?;
-        return drive.run(run.job()).await;
-    }
-    let message: Value = serde_json::from_slice(frame.bytes()).map_err(|_| Error::BadRequest)?;
-    drop(frame);
-    let state = drive.authenticate(message["token"].as_str()).await?;
-    match message["op"].as_str() {
-        Some("status") => drive.status(&state).await,
-        Some("run") => {
-            drop(state);
-            drive
-                .run(serde_json::from_value(message).map_err(|_| Error::BadRequest)?)
-                .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|_| Error::BadRequest)?;
+    let token = std::str::from_utf8(&head[1..]).ok();
+    // Consume the status FIN. Dropping recv early sends STOP_SENDING and
+    // races a browser waiting for acknowledgement of writer.close().
+    if head[0] == 0 {
+        if timeout(READ_TIMEOUT, recv.read(&mut [0u8; 1]))
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(|_| Error::BadRequest)?
+            .is_some()
+        {
+            return Err(Error::BadRequest);
         }
-        _ => Err(Error::BadRequest),
+        return invoke(drive, token, 0, full("")).await;
     }
+    let stream = try_unfold(recv, |mut recv| async move {
+        let next = recv.quic_stream_mut().read_chunk(64 * 1024, true).await?;
+        Ok::<_, std::io::Error>(next.map(|c| (Frame::data(c.bytes), recv)))
+    });
+    invoke(
+        drive,
+        token,
+        head[0],
+        StreamBody::new(stream).boxed_unsync(),
+    )
+    .await
 }
 
 async fn stream(mut send: SendStream, recv: RecvStream, drive: Arc<Drive>) {
-    // A request FIN is normal framing. STOP_SENDING or connection loss on
-    // the reply direction means the reader is gone and must cancel dispatch.
     let result = tokio::select! {
         biased;
-        _ = send.stopped() => return,
-        result = dispatch(recv,&drive) => result,
+        _=send.stopped()=>return,
+        result=dispatch(recv,&drive)=>result,
     };
-    let value = result.unwrap_or_else(|error| {
-        let (status, mut body) = error.reply();
-        body["status"] = status.as_u16().into();
-        Bytes::from(body.to_string())
-    });
-    let _ = timeout(READ_TIMEOUT, async {
-        if send.quic_stream_mut().write_chunk(value).await.is_ok() {
-            let _ = send.finish().await;
+    let response = reply(result);
+    let status = response.status().as_u16().to_be_bytes();
+    let tag = MIME
+        .iter()
+        .position(|v| response.headers()[CONTENT_TYPE] == *v)
+        .unwrap();
+    let mut body = response.into_body();
+    let transfer = async {
+        send.write_all(&[status[0], status[1], tag as u8]).await?;
+        loop {
+            let next = tokio::select! {
+                biased;
+                _=send.stopped()=>return Ok(()),
+                result=body.frame()=>result,
+            };
+            let Some(frame) = next else {
+                break;
+            };
+            if let Ok(chunk) = frame?.into_data() {
+                send.quic_stream_mut().write_chunk(chunk).await?;
+            }
         }
-    })
-    .await;
+        send.finish().await?;
+        Ok::<(), BoxError>(())
+    };
+    if !matches!(timeout(CALL_TIMEOUT, transfer).await, Ok(Ok(()))) {
+        let _ = send.reset(1u32.into());
+    }
 }
 
 async fn session(
@@ -399,7 +402,7 @@ pub async fn serve(
         store: Arc::new(store),
         device_id,
         backend,
-        slots: Semaphore::new(config.max_concurrency),
+        slots: Arc::new(Semaphore::new(config.max_concurrency)),
         config,
     });
     let maintenance = async {

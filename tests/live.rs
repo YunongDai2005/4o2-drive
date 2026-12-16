@@ -69,6 +69,9 @@ impl Mock {
         let path = req.uri().path().to_owned();
         assert!(!req.headers().contains_key("authorization"));
         let bytes = req.into_body().collect().await.unwrap().to_bytes();
+        if path == "/" {
+            return Ok(Response::new(Full::new(bytes)));
+        }
         let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
         self.requests
             .lock()
@@ -76,8 +79,12 @@ impl Mock {
             .push((path.clone(), body.clone()));
         let reply = match path.as_str() {
             "/api/show" => match body["model"].as_str().unwrap() {
-                "alias-host" => json!({"remote_host":"https://cloud.example"}),
-                "alias-model" => json!({"remote_model":"cloud-model"}),
+                "alias-host" => json!({"details":{},"remote_host":"https://cloud.example"}),
+                "alias-model" => json!({"details":{},"remote_model":"cloud-model"}),
+                "empty" => json!({}),
+                "remapped" if self.count("/api/show") > 1 => {
+                    json!({"details":{},"remote_model":"other"})
+                }
                 "missing" => json!({"error":"private file path"}),
                 _ => {
                     json!({"details":{"format":"gguf"}, "remote_host":"","modelfile":"/private/secret"})
@@ -91,16 +98,13 @@ impl Mock {
                     self.started.notify_one();
                     std::future::pending::<()>().await;
                 }
-                let content = match input {
-                    "puppy" => r#"{"label":"Dog."}"#,
-                    "json" => "```json\n{\"animal\":\"dog\"}\n```",
-                    other => other,
-                };
-                let reason = if input == "cut" { "length" } else { "stop" };
                 if path == "/api/chat" {
-                    json!({"done":true,"done_reason":reason,"message":{"content":content}})
+                    json!({"done":true,"message":{"content":input}})
                 } else {
-                    json!({"choices":[{"finish_reason":reason,"message":{"content":content}}]})
+                    let event = json!({"choices":[{"delta":{"content":input}}]});
+                    return Ok(Response::new(Full::new(Bytes::from(format!(
+                        "data: {event}\\n\\ndata: [DONE]\\n\\n"
+                    )))));
                 }
             }
             _ => panic!("unexpected request {path}"),
@@ -249,12 +253,12 @@ impl Fixture {
     }
     fn post(&self) -> RequestBuilder {
         self.client
-            .post(self.http("/v1/run"))
+            .post(self.http("/v2/invoke/text"))
             .bearer_auth(self.token())
     }
     fn status(&self) -> RequestBuilder {
         self.client
-            .get(self.http("/v1/status"))
+            .get(self.http("/v2/status"))
             .bearer_auth(self.token())
     }
     async fn connect(
@@ -290,17 +294,14 @@ impl Fixture {
 }
 
 fn run(input: &str) -> Value {
-    json!({"requestId":"req_123","taskId":"task_abc","revision":1,"systemPrompt":"Classify",
-        "input":input,"maxTokens":64,"output":{"kind":"labels","labels":["cat","dog"],"schema":null},
-        "budgetMs":5000,"requireLocalOnly":true})
+    json!(["Classify", input])
 }
-
 async fn response(request: RequestBuilder, status: u16) -> Value {
     let response = request.send().await.unwrap();
     assert_eq!(response.status().as_u16(), status);
     let value: Value = response.json().await.unwrap();
     assert_eq!(value["ok"], status == 200);
-    assert_eq!(value["protocol"], "4o2-drive.v1");
+    assert_eq!(value["protocol"], "4o2-drive.v2");
     value
 }
 
@@ -310,7 +311,7 @@ async fn pairing_and_http_security() {
     let pairing = String::from_utf8(cli(&f.dir, &["pair"])).unwrap();
     let code = pairing
         .lines()
-        .find_map(|line| line.strip_prefix("4o2drive1_"))
+        .find_map(|line| line.strip_prefix("4o2drive2_"))
         .unwrap();
     let bytes = URL_SAFE_NO_PAD.decode(code).unwrap();
     assert!(bytes == cli(&f.dir, &["pair", "--json"]).trim_ascii());
@@ -331,7 +332,7 @@ async fn pairing_and_http_security() {
             );
         }
     }
-    let url = f.http("/v1/run");
+    let url = f.http("/v2/invoke/text");
     let preflight = f
         .client
         .request(Method::OPTIONS, &url)
@@ -346,7 +347,7 @@ async fn pairing_and_http_security() {
         ("access-control-allow-methods", "GET, POST, OPTIONS"),
         (
             "access-control-allow-headers",
-            "Authorization, Content-Type",
+            "Authorization, Content-Type, Idempotency-Key",
         ),
         ("access-control-allow-private-network", "true"),
         ("access-control-max-age", "600"),
@@ -363,12 +364,12 @@ async fn pairing_and_http_security() {
         assert_eq!(obj["error"]["code"], "origin_denied");
     }
     for req in [
-        f.client.get(f.http("/v1/status")),
+        f.client.get(f.http("/v2/status")),
         f.client.post(&url).bearer_auth("bad"),
     ] {
         assert_eq!(response(req, 401).await["error"]["code"], "unauthorized");
     }
-    for body in [vec![b' '; 262145], b"{".to_vec()] {
+    for body in [vec![b' '; 65537], b"{".to_vec()] {
         assert_eq!(
             response(f.post().body(body), 400).await["error"]["code"],
             "bad_request"
@@ -389,144 +390,89 @@ async fn pairing_and_http_security() {
     assert!((12 * 86400..=13 * 86400).contains(&status["certRemainingSeconds"].as_i64().unwrap()));
     assert_eq!(
         status,
-        json!({"ok":true,"protocol":"4o2-drive.v1","deviceId":f.bundle["deviceId"],
+        json!({"ok":true,"protocol":"4o2-drive.v2","deviceId":f.bundle["deviceId"],
         "certRemainingSeconds":status["certRemainingSeconds"],"certRenewalRequired":false,
         "deviceName":"Desk","certSha256Base64":f.bundle["certSha256Base64"],"certExpiresAt":f.bundle["certExpiresAt"],
-        "backend":{"kind":"ollama","ready":true,"localVerified":true,"defaultModel":"demo","modalities":["text"]}})
+        "backend":{"kind":"ollama","ready":true,"localVerified":true,"capability":"text","probe":true}})
     );
 }
 
 #[tokio::test]
-async fn https_and_ollama_contract() {
+async fn https_and_text_adapters() {
     let f = Fixture::start("demo", &["--https-bind", "127.0.0.1:0"]).await;
-    let url = format!("{}/v1/run", f.bundle["httpsUrl"].as_str().unwrap());
-    let value = response(
-        f.client
-            .post(url)
-            .bearer_auth(f.token())
-            .json(&run("puppy")),
-        200,
-    )
-    .await;
-    assert!(value["elapsedMs"].is_u64());
-    assert_eq!(
-        value,
-        json!({"ok":true,"protocol":"4o2-drive.v1","requestId":"req_123","deviceId":f.bundle["deviceId"],
-        "backendKind":"ollama","localVerified":true,"outputText":"dog","outputLabel":"dog",
-        "outputJson":null,"elapsedMs":value["elapsedMs"]})
-    );
+    let url = format!("{}/v2/invoke/text", f.bundle["httpsUrl"].as_str().unwrap());
+    let input = "a line\\n舟";
+    let reply = f
+        .client
+        .post(url)
+        .bearer_auth(f.token())
+        .json(&run(input))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.headers()["content-type"], "application/x-ndjson");
+    let value: Value = reply.json().await.unwrap();
+    assert_eq!(value["message"]["content"], input);
     let (path, body) = f.mock.last();
     assert_eq!(path, "/api/chat");
-    assert_eq!(body["stream"], false);
-    assert_eq!(body["options"], json!({"temperature":0.0,"num_predict":64}));
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["options"]["num_predict"], 512);
     assert_eq!(
         body["messages"],
-        json!([{"role":"system","content":"Classify"},{"role":"user","content":"puppy"}])
+        json!([{"role":"system","content":"Classify"},{"role":"user","content":input}])
     );
-    assert_eq!(
-        body["format"],
-        json!({"type":"object","properties":{"label":{"type":"string","enum":["cat","dog"]}},
-        "required":["label"],"additionalProperties":false})
-    );
-    assert_eq!(
-        response(f.post().json(&run("rabbit")), 422).await["error"]["code"],
-        "invalid_output"
-    );
-    let mut req = run("json");
-    req["output"] = json!({"kind":"json_object"});
-    let result = response(f.post().json(&req), 200).await;
-    assert_eq!(result["outputJson"], json!({"animal":"dog"}));
-    assert_eq!(f.mock.last().1["format"], "json");
-    req["output"] = json!({"kind":"json_schema","schema":{"type":"object","required":["missing"]}});
-    assert_eq!(
-        response(f.post().json(&req), 422).await["error"]["code"],
-        "invalid_output"
-    );
-    assert_eq!(f.mock.last().1["format"], req["output"]["schema"]);
-    req["input"] = json!("cut");
-    req["output"] = json!({"kind":"text"});
-    assert_eq!(
-        response(f.post().json(&req), 422).await["error"]["code"],
-        "invalid_output"
-    );
-    assert_eq!(f.mock.count("/api/show"), 1);
+    let f = Fixture::start(
+        "demo",
+        &["--backend", "openai-compat", "--trust-local-compat"],
+    )
+    .await;
+    let reply = f.post().json(&run(input)).send().await.unwrap();
+    assert_eq!(reply.headers()["content-type"], "text/event-stream");
+    assert!(reply.text().await.unwrap().contains("[DONE]"));
+    assert_eq!(f.mock.last().1["store"], false);
 }
 
 #[tokio::test]
-async fn cloud_models_blocked_before_prompt_and_failed_checks_fail_closed() {
+async fn model_remap_invalidates_locality_before_the_second_prompt() {
+    let f = Fixture::start("remapped", &[]).await;
+    let first = f.post().json(&run("one")).send().await.unwrap();
+    assert_eq!(first.status(), 200);
+    assert_eq!(
+        first.json::<Value>().await.unwrap()["message"]["content"],
+        "one"
+    );
+    response(f.post().json(&run("two")), 403).await;
+    assert_eq!(f.mock.count("/api/show"), 2);
+    assert_eq!(f.mock.count("/api/chat"), 1);
+}
+
+#[tokio::test]
+async fn requires_local_engine_before_forwarding_text() {
     for model in [
         "m:cloud",
         "m:1b-cloud",
         "alias-host",
         "alias-model",
+        "empty",
         "missing",
     ] {
         let f = Fixture::start(model, &[]).await;
-        let (status, code) = if model == "missing" {
-            (502, "backend_unavailable")
-        } else {
-            (403, "cloud_model_blocked")
-        };
-        let reply = response(f.post().json(&run("private input")), status).await;
-        assert_eq!(reply["error"]["code"], code);
-        assert!(!reply.to_string().contains("private"));
+        let status = if model == "missing" { 502 } else { 403 };
+        response(f.post().json(&run("hi")), status).await;
         assert_eq!(f.mock.count("/api/chat"), 0);
-        if model.contains("cloud") {
-            assert_eq!(f.mock.count("/api/show"), 0);
-        } else {
-            assert_eq!(f.mock.last().1, json!({"model":model}));
-        }
-        let status = response(f.status(), 200).await;
-        assert_eq!(status["backend"]["ready"], model != "missing");
-        assert_eq!(status["backend"]["localVerified"], false);
     }
-}
-
-#[tokio::test]
-async fn openai_compatible_adapter_does_not_claim_locality() {
-    let f = Fixture::start("demo", &["--backend", "openai-compat"]).await;
-    let status = response(f.status(), 200).await;
-    assert_eq!(status["backend"]["ready"], true);
-    assert_eq!(status["backend"]["localVerified"], false);
-    assert!(!status.to_string().contains("hidden-model"));
-    let mut req = run("puppy");
-    assert_eq!(
-        response(f.post().json(&req), 403).await["error"]["code"],
-        "cloud_model_blocked"
-    );
-    assert_eq!(f.mock.count("/v1/chat/completions"), 0);
-    req["requireLocalOnly"] = json!(false);
-    let result = response(f.post().json(&req), 200).await;
-    assert_eq!(result["backendKind"], "openai-compat");
-    assert_eq!(result["localVerified"], false);
-    assert_eq!(result["outputLabel"], "dog");
-    let (path, body) = f.mock.last();
-    assert_eq!(path, "/v1/chat/completions");
-    assert_eq!(body["response_format"]["type"], "json_schema");
-    assert_eq!(
-        body["response_format"]["json_schema"]["schema"]["properties"]["label"]["enum"],
-        json!(["cat", "dog"])
-    );
-    assert_eq!(body["stream"], false);
-    assert_eq!(body["max_tokens"], 64);
-    assert_eq!(body["temperature"], 0.0);
-    req["input"] = json!("json");
-    req["output"] = json!({"kind":"json_object"});
-    assert_eq!(
-        response(f.post().json(&req), 200).await["outputJson"]["animal"],
-        "dog"
-    );
-    assert_eq!(
-        f.mock.last().1["response_format"],
-        json!({"type":"json_object"})
-    );
-    req["output"] = json!({"kind":"text"});
-    req["input"] = json!("test");
-    assert_eq!(
-        response(f.post().json(&req), 200).await["outputText"],
-        "test"
-    );
-    assert!(f.mock.last().1.get("response_format").is_none());
+    for (model, extra, code) in [
+        ("demo", vec!["--backend", "openai-compat"], 403),
+        (
+            "unknown",
+            vec!["--backend", "openai-compat", "--trust-local-compat"],
+            502,
+        ),
+    ] {
+        let f = Fixture::start(model, &extra).await;
+        response(f.post().json(&run("hi")), code).await;
+        assert_eq!(f.mock.count("/v1/chat/completions"), 0);
+    }
 }
 
 async fn write_stream(connection: &Connection, bytes: &[u8]) -> wtransport::RecvStream {
@@ -536,58 +482,110 @@ async fn write_stream(connection: &Connection, bytes: &[u8]) -> wtransport::Recv
     recv
 }
 
-async fn exchange(connection: &Connection, bytes: &[u8]) -> Value {
+fn frame(tag: u8, token: &str, data: &[u8]) -> Vec<u8> {
+    [&[tag][..], token.as_bytes(), data].concat()
+}
+async fn exchange(connection: &Connection, message: &[u8]) -> Vec<u8> {
     timeout(WAIT, async {
-        let mut recv = write_stream(connection, bytes).await;
+        let mut recv = write_stream(connection, message).await;
         let mut bytes = Vec::new();
-        let mut buf = [0; 1024];
+        let mut buf = [0; 4096];
         while let Some(n) = recv.read(&mut buf).await.unwrap() {
             bytes.extend_from_slice(&buf[..n]);
         }
-        serde_json::from_slice(&bytes).unwrap()
+        bytes
     })
     .await
     .unwrap()
 }
+async fn wt_status(session: &Connection, token: &str) -> Value {
+    let bytes = exchange(session, &frame(0, token, &[])).await;
+    assert_eq!(bytes[2], 3);
+    let mut obj: Value = serde_json::from_slice(&bytes[3..]).unwrap();
+    obj["status"] = json!(u16::from_be_bytes([bytes[0], bytes[1]]));
+    obj
+}
 
 #[tokio::test]
-async fn webtransport_pin_origin_and_bidi_streams() {
+async fn webtransport_pin_origin_status_and_split_header() {
     let f = Fixture::start("demo", &[]).await;
     assert!(f.connect(ORIGIN, true).await.is_err());
     assert!(f.connect("https://denied.example", false).await.is_err());
     let connection = f.connect(ORIGIN, false).await.unwrap();
-    let msg = json!({"op":"status","token":f.token()});
-    let status = exchange(&connection, msg.to_string().as_bytes()).await;
-    let mut http = response(f.status(), 200).await;
-    // HTTP and QUIC can straddle a wall-clock second.
-    let remaining = status["certRemainingSeconds"].as_i64().unwrap();
-    assert!((remaining - 5..=remaining).contains(&http["certRemainingSeconds"].as_i64().unwrap()));
-    http["certRemainingSeconds"] = remaining.into();
-    assert_eq!(status, http);
-    let bad = exchange(&connection, br#"{"op":"status","token":"bad"}"#).await;
-    assert_eq!(bad["error"]["code"], "unauthorized");
-    assert_eq!(bad["protocol"], "4o2-drive.v1");
-    let mut msg = run("puppy");
-    msg["op"] = json!("run");
     assert_eq!(
-        exchange(&connection, msg.to_string().as_bytes()).await["error"]["code"],
-        "unauthorized"
+        wt_status(&connection, f.token()).await["deviceId"],
+        f.bundle["deviceId"]
     );
-    msg["token"] = json!(f.token());
-    let mut wt_reply = exchange(&connection, msg.to_string().as_bytes()).await;
-    let http_reply = response(f.post().json(&run("puppy")), 200).await;
-    assert!(wt_reply["elapsedMs"].is_number());
-    wt_reply["elapsedMs"] = http_reply["elapsedMs"].clone();
-    assert_eq!(wt_reply, http_reply);
-    let mut oversized = msg.to_string().into_bytes();
-    oversized.resize(262145, b' ');
+    let msg = frame(1, f.token(), run("sample").to_string().as_bytes());
+    let (mut tx, mut rx) = connection.open_bi().await.unwrap().await.unwrap();
+    for block in msg.chunks(3) {
+        tx.write_all(block).await.unwrap();
+    }
+    tx.finish().await.unwrap();
+    let mut header = [0; 3];
+    rx.read_exact(&mut header).await.unwrap();
+    assert_eq!(header, [0, 200, 2]);
+    let mut data = Vec::new();
+    let mut buf = [0; 8];
+    while let Some(n) = rx.read(&mut buf).await.unwrap() {
+        data.extend_from_slice(&buf[..n]);
+    }
+    let value: Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(value["message"]["content"], "sample");
     assert_eq!(
-        exchange(&connection, &oversized).await["error"]["code"],
-        "bad_request"
+        exchange(&connection, &[1, 2]).await[0..2],
+        400u16.to_be_bytes()
     );
-    assert_eq!(f.mock.count("/api/chat"), 2);
 }
 
+#[tokio::test]
+async fn raw_echo_and_operation_scope_on_both_transports() {
+    let f = Fixture::start("demo", &["--backend", "raw"]).await;
+    let session = f.connect(ORIGIN, false).await.unwrap();
+    let payload = (0..=255)
+        .cycle()
+        .take(2 * 1024 * 1024 + 19)
+        .collect::<Vec<u8>>();
+    let answer = exchange(&session, &frame(2, f.token(), &payload)).await;
+    assert_eq!(answer[..3], [0, 200, 0]);
+    assert!(answer[3..] == payload);
+    let reply = f
+        .client
+        .post(f.http("/v2/invoke/bytes"))
+        .bearer_auth(f.token())
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    assert!(reply.bytes().await.unwrap() == payload);
+    response(f.post().json(&run("no")), 404).await;
+    let f = Fixture::start("demo", &[]).await;
+    response(
+        f.client
+            .post(f.http("/v2/invoke/bytes"))
+            .bearer_auth(f.token()),
+        404,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn changed_or_unreadable_private_snapshot_fails_closed() {
+    let f = Fixture::start("demo", &[]).await;
+    let session = f.connect(ORIGIN, false).await.unwrap();
+    let path = f.dir.path().join("state.json");
+    let old = std::fs::read(&path).unwrap();
+    let mut changed: Value = serde_json::from_slice(&old).unwrap();
+    changed["config"]["model"] = json!("different");
+    for v in [vec![], changed.to_string().into_bytes()] {
+        std::fs::write(&path, v).unwrap();
+        response(f.status(), 401).await;
+        assert_eq!(wt_status(&session, f.token()).await["status"], 401);
+    }
+    std::fs::write(path, old).unwrap();
+    response(f.status(), 200).await;
+}
 #[tokio::test]
 async fn http_disconnect_cancels_upstream_and_releases_slot() {
     let f = Fixture::start("demo", &["--max-concurrency", "1"]).await;
@@ -596,7 +594,7 @@ async fn http_disconnect_cancels_upstream_and_releases_slot() {
         .unwrap();
     let body = run("hang").to_string();
     let req = format!(
-        "POST /v1/run HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /v2/invoke/text HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
         f.token(),
         body.len()
     );
@@ -606,71 +604,29 @@ async fn http_disconnect_cancels_upstream_and_releases_slot() {
     timeout(Duration::from_secs(2), f.mock.cancelled.notified())
         .await
         .expect("upstream kept running after TCP close");
-    response(f.post().json(&run("puppy")), 200).await;
+    assert_eq!(
+        f.post().json(&run("hi")).send().await.unwrap().status(),
+        200
+    );
 }
 
 #[tokio::test]
-async fn webtransport_abort_cancels_and_queue_shares_http_deadline() {
+async fn quic_abort_releases_shared_http_slot() {
     let f = Fixture::start("demo", &["--max-concurrency", "1"]).await;
     let connection = f.connect(ORIGIN, false).await.unwrap();
-    let mut msg = run("hang");
-    msg["op"] = json!("run");
-    msg["token"] = json!(f.token());
-    let recv = write_stream(&connection, msg.to_string().as_bytes()).await;
+    let recv = write_stream(
+        &connection,
+        &frame(1, f.token(), run("hang").to_string().as_bytes()),
+    )
+    .await;
     timeout(WAIT, f.mock.started.notified()).await.unwrap();
-    let mut queued = run("puppy");
-    queued["budgetMs"] = json!(1);
-    let start = tokio::time::Instant::now();
-    assert_eq!(
-        response(f.post().json(&queued), 504).await["error"]["code"],
-        "timeout"
-    );
-    assert!(start.elapsed() >= Duration::from_millis(240));
-    assert_eq!(f.mock.count("/api/chat"), 1);
+    response(f.post().json(&run("hi")), 429).await;
     recv.stop(0u32.into());
-    timeout(Duration::from_secs(2), f.mock.cancelled.notified())
-        .await
-        .expect("upstream kept running after STOP_SENDING");
-    response(f.post().json(&run("puppy")), 200).await;
-}
-
-#[tokio::test]
-async fn budget_expiration_drops_inference() {
-    let f = Fixture::start("demo", &[]).await;
-    let mut req = run("hang");
-    req["budgetMs"] = json!(300);
+    timeout(WAIT, f.mock.cancelled.notified()).await.unwrap();
     assert_eq!(
-        response(f.post().json(&req), 504).await["error"]["code"],
-        "timeout"
+        f.post().json(&run("hi")).send().await.unwrap().status(),
+        200
     );
-    timeout(Duration::from_secs(2), f.mock.cancelled.notified())
-        .await
-        .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn trusted_compat_verifies_selected_model_and_doctor_redacts_secrets() {
-    let f = Fixture::start(
-        "demo",
-        &["--backend", "openai-compat", "--trust-local-compat"],
-    )
-    .await;
-    let report = String::from_utf8(cli(&f.dir, &["doctor"])).unwrap();
-    assert!(!report.contains(f.token()) && !report.contains("hidden-model"));
-    assert_eq!(
-        serde_json::from_str::<Value>(&report).unwrap()["backend"]["localVerified"],
-        true
-    );
-    let result = response(f.post().json(&run("puppy")), 200).await;
-    assert_eq!(result["localVerified"], true);
-    assert_eq!(result["outputLabel"], "dog");
-    let missing = Fixture::start(
-        "other",
-        &["--backend", "openai-compat", "--trust-local-compat"],
-    )
-    .await;
-    response(missing.post().json(&run("puppy")), 502).await;
-    assert_eq!(missing.mock.count("/v1/chat/completions"), 0);
 }
 
 #[test]
@@ -823,21 +779,13 @@ async fn custom_https_leaf_is_independent_of_webtransport_pin() {
     assert!(url.starts_with("https://localhost:"));
     let result = response(
         client
-            .get(format!("{url}/v1/status"))
+            .get(format!("{url}/v2/status"))
             .bearer_auth(f.token()),
         200,
     )
     .await;
     assert_eq!(result["certSha256Base64"], f.bundle["certSha256Base64"]);
     f.connect(ORIGIN, false).await.unwrap();
-}
-
-async fn wt_status(session: &Connection, token: &str) -> Value {
-    exchange(
-        session,
-        json!({"op":"status", "token":token}).to_string().as_bytes(),
-    )
-    .await
 }
 
 #[tokio::test]
@@ -856,16 +804,9 @@ async fn rotate_token_revokes_http_and_open_webtransport_session_immediately() {
             "unauthorized"
         );
     }
-    let mut job = run("puppy");
-    job["op"] = json!("run");
-    job["token"] = json!(old);
-    for denied in [
-        wt_status(&session, &old).await,
-        exchange(&session, job.to_string().as_bytes()).await,
-    ] {
-        assert_eq!(denied["status"], 401);
-        assert_eq!(denied["error"]["code"], "unauthorized");
-    }
+    assert_eq!(wt_status(&session, &old).await["status"], 401);
+    let denied = exchange(&session, &frame(1, &old, run("no").to_string().as_bytes())).await;
+    assert_eq!(&denied[..2], &401u16.to_be_bytes());
     assert_eq!(f.mock.count("/api/chat"), 0);
 
     let fresh: Value = serde_json::from_slice(&cli(&f.dir, &["pair", "--json"])).unwrap();
@@ -890,7 +831,7 @@ async fn hot_renewal_preserves_sessions_and_reloads_tls_and_quic() {
     let session = f.connect(ORIGIN, false).await.unwrap();
     let old = wt_status(&session, f.token()).await;
     assert!(old["certRemainingSeconds"].as_i64().unwrap() <= 48 * 3600 + 3);
-    let https = format!("{}/v1/status", f.bundle["httpsUrl"].as_str().unwrap());
+    let https = format!("{}/v2/status", f.bundle["httpsUrl"].as_str().unwrap());
     response(
         Fixture::pinned_client(&f.dir)
             .get(&https)
@@ -1006,6 +947,3 @@ fn legacy_server_cannot_silently_keep_a_revoked_token() {
         assert!(fresh[key] == legacy[key]);
     }
 }
-
-#[path = "cases/streams.rs"]
-mod streams;
