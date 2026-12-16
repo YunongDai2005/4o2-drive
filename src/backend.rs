@@ -1,19 +1,32 @@
-use std::{net::IpAddr, time::Duration};
-
-use anyhow::{Result, ensure};
-use clap::ValueEnum;
-use reqwest::{Client, RequestBuilder, Url};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use tokio::{sync::Mutex, time::Instant};
-
-use crate::{
-    Error, RunRequest,
-    output::{Answer, Output},
-    state::Config,
+use std::{
+    net::IpAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
 };
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, ValueEnum)]
+use anyhow::{Result, ensure};
+use http_body_util::Full;
+use hyper::{
+    Request, Uri,
+    body::Bytes,
+    header::{ACCEPT, CONTENT_TYPE, HeaderValue},
+};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder, MaybeHttpsStream};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioTimer},
+};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
+use serde_json::{Value, json};
+use tokio::{sync::Mutex, time::Instant};
+use tower::{Service, ServiceExt};
+use url::Url;
+
+use crate::{Error, RunRequest, frame::Frame, output::Output, state::Config};
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
     Ollama,
@@ -29,12 +42,53 @@ impl Kind {
     }
 }
 
+type Socket = <HttpsConnector<HttpConnector> as Service<Uri>>::Response;
+type ModelClient = Client<ModelConnector, Full<Bytes>>;
+const CONNECT: Duration = Duration::from_secs(3);
+
+enum Dialer {
+    Plain(HttpConnector),
+    Tls(HttpsConnector<HttpConnector>),
+}
+
+// The pool clones this handle for each checkout. Allocate a timed connection
+// future only when it actually needs a new socket.
+#[derive(Clone)]
+struct ModelConnector(Arc<Dialer>);
+
+impl Service<Uri> for ModelConnector {
+    type Response = Socket;
+    type Error = tower::BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Socket, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // Each dial awaits readiness on its own connector via oneshot.
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let dialer = self.0.clone();
+        Box::pin(async move {
+            tokio::time::timeout(CONNECT, async {
+                match dialer.as_ref() {
+                    Dialer::Plain(http) => {
+                        Ok(MaybeHttpsStream::Http(http.clone().oneshot(uri).await?))
+                    }
+                    Dialer::Tls(https) => https.clone().oneshot(uri).await,
+                }
+            })
+            .await?
+        })
+    }
+}
+
 pub struct Backend {
-    client: Client,
-    base: String,
+    client: ModelClient,
+    metadata_uri: Uri,
+    chat_uri: Uri,
     pub kind: Kind,
     model: String,
-    loopback: bool,
+    local_candidate: bool,
     trust_local_compat: bool,
     // One configured model per process. Never cache failed probes.
     show: Mutex<Option<(Instant, bool)>>,
@@ -55,23 +109,118 @@ fn remote_model(show: &Value) -> bool {
         })
 }
 
-async fn read_json(request: RequestBuilder) -> Result<Value, Error> {
-    let mut response = request.send().await.map_err(|_| Error::Backend)?;
-    if !response.status().is_success() {
-        return Err(Error::Backend);
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Backend)? {
-        if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
-            return Err(Error::Backend);
+// Same HTTP/1 pool, WebPKI trust roots, TLS 1.2/1.3 and connection deadline.
+// Hyper has no ambient proxy discovery, redirects, or request replay middleware.
+fn model_client(https: bool) -> ModelClient {
+    let mut http = HttpConnector::new();
+
+    http.enforce_http(false);
+    http.set_nodelay(true);
+    http.set_connect_timeout(Some(CONNECT));
+    http.set_keepalive(Some(Duration::from_secs(15)));
+    http.set_keepalive_interval(Some(Duration::from_secs(15)));
+    http.set_keepalive_retries(Some(3));
+    let connector = if https {
+        let tls = HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_only()
+            .enable_http1()
+            .wrap_connector(http);
+        Dialer::Tls(tls)
+    } else {
+        http.enforce_http(true);
+        Dialer::Plain(http)
+    };
+    Client::builder(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build(ModelConnector(Arc::new(connector)))
+}
+
+// Emit the two wire formats from borrowed fields. Neither the prompt nor a
+// caller-supplied schema is cloned into a second JSON tree.
+struct Chat<'a>(&'a Backend, &'a RunRequest);
+
+impl Serialize for Chat<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Message<'a> {
+            role: &'static str,
+            content: &'a str,
         }
-        bytes.extend_from_slice(&chunk);
+        #[derive(Serialize)]
+        struct Options {
+            temperature: f32,
+            num_predict: u32,
+        }
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Format<'a> {
+            JsonObject,
+            JsonSchema { json_schema: Schema<'a> },
+        }
+        #[derive(Serialize)]
+        struct Schema<'a> {
+            name: &'static str,
+            schema: crate::output::WireSchema<'a>,
+            strict: bool,
+        }
+
+        let Self(backend, req) = self;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("model", &backend.model)?;
+        map.serialize_entry("stream", &false)?;
+        map.serialize_entry(
+            "messages",
+            &[
+                Message {
+                    role: "system",
+                    content: &req.system_prompt,
+                },
+                Message {
+                    role: "user",
+                    content: &req.input,
+                },
+            ],
+        )?;
+        let object = matches!(req.output, Output::JsonObject);
+        let schema = req.output.schema();
+        match backend.kind {
+            Kind::Ollama => {
+                map.serialize_entry(
+                    "options",
+                    &Options {
+                        temperature: 0.0,
+                        num_predict: req.max_tokens,
+                    },
+                )?;
+                map.serialize_entry("truncate", &false)?;
+                if let Some(schema) = schema {
+                    map.serialize_entry("format", &schema)?;
+                } else if object {
+                    map.serialize_entry("format", "json")?;
+                }
+            }
+            Kind::OpenaiCompat => {
+                map.serialize_entry("temperature", &0.0)?;
+                map.serialize_entry("max_tokens", &req.max_tokens)?;
+                if let Some(schema) = schema {
+                    let format = Format::JsonSchema {
+                        json_schema: Schema {
+                            name: "answer",
+                            schema,
+                            strict: true,
+                        },
+                    };
+                    map.serialize_entry("response_format", &format)?;
+                } else if object {
+                    map.serialize_entry("response_format", &Format::JsonObject)?;
+                }
+            }
+        }
+        map.end()
     }
-    let json: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Backend)?;
-    if !json.is_object() || !json["error"].is_null() {
-        return Err(Error::Backend);
-    }
-    Ok(json)
 }
 
 impl Backend {
@@ -98,24 +247,50 @@ impl Backend {
         if config.backend == Kind::OpenaiCompat {
             base = base.strip_suffix("/v1").unwrap_or(base);
         }
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .build()?;
+        let (metadata, chat) = match config.backend {
+            Kind::Ollama => ("/api/show", "/api/chat"),
+            Kind::OpenaiCompat => ("/v1/models", "/v1/chat/completions"),
+        };
         Ok(Self {
-            client,
-            base: base.into(),
+            client: model_client(url.scheme() == "https"),
+            metadata_uri: format!("{base}{metadata}").parse()?,
+            chat_uri: format!("{base}{chat}").parse()?,
             kind: config.backend,
             model: config.model.clone(),
-            loopback,
+            local_candidate: loopback && !cloud_name(&config.model),
             trust_local_compat: config.trust_local_compat,
             show: Mutex::new(None),
         })
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base)
+    async fn request(&self, uri: &Uri, body: Option<Vec<u8>>) -> Result<Frame, Error> {
+        const MAX: usize = 4 * 1024 * 1024;
+        let request = match body {
+            Some(body) => Request::post(uri)
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .header(ACCEPT, HeaderValue::from_static("*/*"))
+                .body(Full::new(Bytes::from(body))),
+            None => Request::get(uri)
+                .header(ACCEPT, HeaderValue::from_static("*/*"))
+                .body(Full::default()),
+        }
+        .map_err(|_| Error::Backend)?;
+        let response = self
+            .client
+            .request(request)
+            .await
+            .map_err(|_| Error::Backend)?;
+        if !response.status().is_success() {
+            return Err(Error::Backend);
+        }
+        Frame::http(response.into_body(), MAX, true)
+            .await
+            .map_err(|_| Error::Backend)
+    }
+
+    async fn metadata(&self, body: Option<Vec<u8>>) -> Result<Value, Error> {
+        let frame = self.request(&self.metadata_uri, body).await?;
+        crate::completion::object(frame.bytes())
     }
 
     async fn probe(&self) -> Result<bool, Error> {
@@ -127,18 +302,15 @@ impl Backend {
                 {
                     return Ok(verified);
                 }
-                let info = read_json(
-                    self.client
-                        .post(self.url("/api/show"))
-                        .json(&json!({"model":self.model})),
-                )
-                .await?;
-                let verified = self.loopback && !cloud_name(&self.model) && !remote_model(&info);
+                let body =
+                    serde_json::to_vec(&json!({"model":self.model})).map_err(|_| Error::Backend)?;
+                let info = self.metadata(Some(body)).await?;
+                let verified = self.local_candidate && !remote_model(&info);
                 *cache = Some((Instant::now(), verified));
                 Ok(verified)
             }
             Kind::OpenaiCompat => {
-                let models = read_json(self.client.get(self.url("/v1/models"))).await?;
+                let models = self.metadata(None).await?;
                 if !models["data"]
                     .as_array()
                     .is_some_and(|list| list.iter().any(|v| v["id"] == self.model))
@@ -161,10 +333,9 @@ impl Backend {
             "localVerified":result.unwrap_or(false), "modalities":["text"]})
     }
 
-    pub async fn run(&self, req: &RunRequest) -> Result<(Answer, bool), Error> {
+    pub async fn run(&self, req: &mut RunRequest) -> Result<(Frame, bool), Error> {
         if req.require_local_only
-            && (cloud_name(&self.model)
-                || !self.loopback
+            && (!self.local_candidate
                 || (self.kind == Kind::OpenaiCompat && !self.trust_local_compat))
         {
             return Err(Error::CloudBlocked);
@@ -178,55 +349,11 @@ impl Backend {
             return Err(Error::CloudBlocked);
         }
 
-        let mut body = json!({"model": self.model, "stream":false,
-            "messages":[{"role":"system","content":req.system_prompt},{"role":"user","content":req.input}]});
-        let object = matches!(req.output, Output::JsonObject);
-        let path = match self.kind {
-            Kind::Ollama => {
-                body["options"] = json!({"temperature":0.0, "num_predict":req.max_tokens});
-                body["truncate"] = json!(false);
-                if let Some(schema) = req.output.schema() {
-                    body["format"] = schema;
-                } else if object {
-                    body["format"] = json!("json");
-                }
-                "/api/chat"
-            }
-            Kind::OpenaiCompat => {
-                body["temperature"] = json!(0.0);
-                body["max_tokens"] = json!(req.max_tokens);
-                if let Some(schema) = req.output.schema() {
-                    body["response_format"] = json!({"type":"json_schema",
-                        "json_schema":{"name":"answer","schema":schema,"strict":true}});
-                } else if object {
-                    body["response_format"] = json!({"type":"json_object"});
-                }
-                "/v1/chat/completions"
-            }
-        };
-        let response = read_json(self.client.post(self.url(path)).json(&body)).await?;
-        let (message, reason) = match self.kind {
-            Kind::Ollama => {
-                if response["done"] == false {
-                    return Err(Error::InvalidOutput);
-                }
-                (&response["message"], &response["done_reason"])
-            }
-            Kind::OpenaiCompat => {
-                let choice = &response["choices"][0];
-                (&choice["message"], &choice["finish_reason"])
-            }
-        };
-        if (!reason.is_null()
-            && !matches!(reason.as_str(), Some("stop" | "end_turn" | "stop_sequence")))
-            || !message["refusal"].is_null()
-            || message["tool_calls"]
-                .as_array()
-                .is_some_and(|calls| !calls.is_empty())
-        {
-            return Err(Error::InvalidOutput);
-        }
-        let content = message["content"].as_str().ok_or(Error::InvalidOutput)?;
-        Ok((req.output.validate(content)?, local))
+        let mut bytes = Vec::with_capacity(req.input.len() + req.system_prompt.len() + 256);
+        serde_json::to_writer(&mut bytes, &Chat(self, req)).map_err(|_| Error::Backend)?;
+        req.input = String::new();
+        req.system_prompt = String::new();
+        let frame = self.request(&self.chat_uri, Some(bytes)).await?;
+        Ok((frame, local))
     }
 }

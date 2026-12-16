@@ -1,0 +1,34 @@
+      --state-dir <STATE_DIR>
+          Private state directory (default ~/.config/4o2-drive)
+      --device-name <DEVICE_NAME>
+          Device label, safe to display to paired apps
+      --allow-origin <ALLOW_ORIGIN>
+          Add a serialized origin (repeat to add more)
+      --lan-ip <LAN_IP>
+          Override the advertised IPv4 address for wildcard listeners
+      --model <MODEL>
+
+      --backend <BACKEND>
+          [possible values: ollama, openai-compat]
+      --upstream-url <UPSTREAM_URL>
+
+      --http-bind <HTTP_BIND>
+          Loopback HTTP address (initially 127.0.0.1:14402)
+      --wt-bind <WT_BIND>
+          QUIC address (initially 0.0.0.0:14403)
+      --https-bind <HTTPS_BIND>
+          Enable a TLS REST listener on this address
+      --https-cert <HTTPS_CERT>
+          Server certificate chain PEM for HTTPS only (defaults to the device leaf)
+      --https-key <HTTPS_KEY>
+          Private key PEM for HTTPS only
+      --https-host <HTTPS_HOST>
+          DNS name advertised for a custom HTTPS certificate
+      --no-https
+          Disable a previously configured TLS REST listener
+      --trust-local-compat[=<TRUST_LOCAL_COMPAT>]
+          Attest that the selected loopback OpenAI-compatible service runs this model locally [possible values: true, false]
+      --max-concurrency <MAX_CONCURRENCY>
+          Maximum simultaneous model calls (initially 2)
+  -h, --help
+          Print help

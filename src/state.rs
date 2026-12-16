@@ -1,5 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
+    io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     path::PathBuf,
 };
@@ -70,7 +71,7 @@ pub fn parse_pairing_code(code: &str) -> Result<PairingBundle> {
 // directly, so URL normalization cannot turn a path or userinfo into a match.
 fn valid_origin(rule: &str) -> bool {
     let origin = rule.strip_suffix(":*").unwrap_or(rule);
-    let Ok(url) = reqwest::Url::parse(origin) else {
+    let Ok(url) = url::Url::parse(origin) else {
         return false;
     };
     matches!(url.scheme(), "https" | "http")
@@ -341,7 +342,7 @@ impl State {
         self.bundle_for(self.address)
     }
 
-    pub fn bundle_for(&self, ip: Ipv4Addr) -> Result<PairingBundle> {
+    fn endpoints(&self, ip: Ipv4Addr) -> Result<(String, Option<String>, String)> {
         ensure!(
             self.sans.contains(&ip.to_string()),
             "stop serve before adding a new certificate address"
@@ -353,16 +354,37 @@ impl State {
             }
             addr
         };
+        Ok((
+            format!("http://{}", c.http_bind),
+            c.https_bind.map(|addr| match &c.https_host {
+                Some(host) => format!("https://{host}:{}", addr.port()),
+                None => format!("https://{}", advertised(addr)),
+            }),
+            format!("https://{}{WT_PATH}", advertised(c.wt_bind)),
+        ))
+    }
+
+    pub fn into_server(self) -> Result<(Config, String)> {
+        // The active leaf was just verified or renewed. Serving needs only
+        // addresses, not another key parse, certificate digest or token copy.
+        let (http, tls, wt) = self.endpoints(self.address)?;
+        println!(
+            "Listening on {http} and {wt}{}",
+            tls.map(|s| format!(" and {s}")).unwrap_or_default()
+        );
+        Ok((self.config, self.device_id))
+    }
+
+    pub fn bundle_for(&self, ip: Ipv4Addr) -> Result<PairingBundle> {
+        let (http_loopback_url, https_url, webtransport_url) = self.endpoints(ip)?;
+        let c = &self.config;
         Ok(PairingBundle {
             protocol: PROTOCOL.into(),
             device_id: self.device_id.clone(),
             device_name: c.device_name.clone(),
-            http_loopback_url: format!("http://{}", c.http_bind),
-            https_url: c.https_bind.map(|addr| match &c.https_host {
-                Some(host) => format!("https://{host}:{}", addr.port()),
-                None => format!("https://{}", advertised(addr)),
-            }),
-            webtransport_url: format!("https://{}{WT_PATH}", advertised(c.wt_bind)),
+            http_loopback_url,
+            https_url,
+            webtransport_url,
             cert_sha256_base64: self.pin()?,
             cert_expires_at: OffsetDateTime::from_unix_timestamp(self.validity()?.1)?
                 .format(&Rfc3339)?,
@@ -375,9 +397,9 @@ impl State {
 // state.lock reserves the listeners and configuration for one server.
 // update.lock serializes short read-modify-write transactions with the CLI.
 // Readers can always open the last atomic snapshot without taking either lock.
-#[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
+    snapshot: PathBuf,
 }
 
 impl Store {
@@ -396,7 +418,10 @@ impl Store {
             builder.mode(0o700);
         }
         builder.create(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            snapshot: dir.join("state.json"),
+            dir,
+        })
     }
 
     fn lock_file(&self, name: &str) -> Result<File> {
@@ -426,27 +451,41 @@ impl Store {
     }
 
     pub fn exists(&self) -> Result<bool> {
-        Ok(self.dir.join("state.json").try_exists()?)
+        Ok(self.snapshot.try_exists()?)
     }
 
     pub fn load(&self) -> Result<State> {
-        let file = File::open(self.dir.join("state.json"))?;
+        let mut file = File::open(&self.snapshot)?;
+        let metadata = file.metadata()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             ensure!(
-                file.metadata()?.permissions().mode() & 0o077 == 0,
+                metadata.permissions().mode() & 0o077 == 0,
                 "state.json must be private (chmod 600)"
             );
         }
-        let state: State = serde_json::from_reader(std::io::BufReader::new(file))?;
+        // Ordinary snapshots fit in a blocking worker's stack buffer. Use the
+        // size from the permissions check, and still require EOF. The open file
+        // remains a consistent snapshot across an atomic token replacement.
+        let mut small = [0; 4096];
+        let state: State = if metadata.len() <= small.len() as u64 {
+            let bytes = &mut small[..metadata.len() as usize];
+            file.read_exact(bytes)?;
+            ensure!(file.read(&mut [0])? == 0, "state changed during read");
+            serde_json::from_slice(bytes)?
+        } else {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            serde_json::from_slice(&bytes)?
+        };
         ensure!(
             state
                 .token
                 .strip_prefix("drv_tok_")
                 .is_some_and(|s| URL_SAFE_NO_PAD
-                    .decode(s)
-                    .is_ok_and(|bytes| bytes.len() == 32)),
+                    .decode_slice(s, &mut [0; 32])
+                    .is_ok_and(|len| len == 32)),
             "invalid device token"
         );
         Ok(state)
@@ -456,9 +495,10 @@ impl Store {
         let mut file = tempfile::Builder::new()
             .prefix(".state-")
             .tempfile_in(&self.dir)?;
-        serde_json::to_writer(&mut file, state)?;
+        // serde's token-at-a-time writes would each become a filesystem call.
+        file.write_all(&serde_json::to_vec(state)?)?;
         file.as_file().sync_all()?;
-        file.persist(self.dir.join("state.json"))?;
+        file.persist(&self.snapshot)?;
         Ok(())
     }
 }

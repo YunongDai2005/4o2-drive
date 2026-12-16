@@ -1,7 +1,7 @@
 use crate::Error;
 use regex_lite::{Regex, RegexBuilder};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 type Patterns = HashMap<String, Regex>;
@@ -21,9 +21,9 @@ pub enum Output {
     },
 }
 
-pub struct Answer {
-    pub text: String,
-    pub label: Option<String>,
+pub struct Answer<'a> {
+    pub text: &'a str,
+    pub label: Option<&'a str>,
     pub json: Option<Value>,
 }
 
@@ -57,8 +57,13 @@ pub fn normalize_label<'a>(raw: &str, labels: &'a [String]) -> Option<&'a str> {
     if let Some(label) = exact(text) {
         return Some(label);
     }
-    let lower = text.to_lowercase();
-    let mut matches = labels.iter().filter(|s| s.to_lowercase() == lower);
+    // Unicode case mappings can cross the ASCII boundary (e.g. Kelvin sign).
+    let ascii = text.is_ascii() && labels.iter().all(|s| s.is_ascii());
+    let lower = (!ascii).then(|| text.to_lowercase());
+    let mut matches = labels.iter().filter(|s| match &lower {
+        None => s.eq_ignore_ascii_case(text),
+        Some(folded) => s.to_lowercase() == *folded,
+    });
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
 }
@@ -85,6 +90,48 @@ fn clean_json(text: &str) -> &str {
     text
 }
 
+pub enum WireSchema<'a> {
+    User(&'a Value),
+    Labels(&'a [String]),
+}
+
+impl Serialize for WireSchema<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Object<'a> {
+            r#type: &'static str,
+            properties: Properties<'a>,
+            required: [&'static str; 1],
+            #[serde(rename = "additionalProperties")]
+            additional_properties: bool,
+        }
+        #[derive(Serialize)]
+        struct Properties<'a> {
+            label: Label<'a>,
+        }
+        #[derive(Serialize)]
+        struct Label<'a> {
+            r#type: &'static str,
+            r#enum: &'a [String],
+        }
+        match self {
+            Self::User(schema) => schema.serialize(serializer),
+            Self::Labels(labels) => Object {
+                r#type: "object",
+                properties: Properties {
+                    label: Label {
+                        r#type: "string",
+                        r#enum: labels,
+                    },
+                },
+                required: ["label"],
+                additional_properties: false,
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
 impl Output {
     pub fn check(&mut self) -> Result<(), Error> {
         match self {
@@ -93,7 +140,10 @@ impl Output {
                     return Err(Error::BadRequest);
                 }
                 for label in labels.iter_mut() {
-                    *label = trim(label).to_owned();
+                    let trimmed = trim(label);
+                    if trimmed.len() != label.len() {
+                        *label = trimmed.to_owned();
+                    }
                 }
                 if labels
                     .iter()
@@ -114,24 +164,21 @@ impl Output {
         Ok(())
     }
 
-    pub fn schema(&self) -> Option<Value> {
+    pub fn schema(&self) -> Option<WireSchema<'_>> {
         match self {
-            Self::JsonSchema { schema, .. } => Some(schema.clone()),
-            Self::Labels { labels } => Some(json!({
-                "type":"object","properties":{"label":{"type":"string","enum":labels}},
-                "required":["label"],"additionalProperties":false
-            })),
+            Self::JsonSchema { schema, .. } => Some(WireSchema::User(schema)),
+            Self::Labels { labels } => Some(WireSchema::Labels(labels)),
             _ => None,
         }
     }
 
-    pub fn validate(&self, text: &str) -> Result<Answer, Error> {
+    pub fn validate<'a>(&'a self, text: &'a str) -> Result<Answer<'a>, Error> {
         let invalid = Error::InvalidOutput;
         if trim(text).is_empty() {
             return Err(invalid);
         }
         let mut answer = Answer {
-            text: text.into(),
+            text,
             label: None,
             json: None,
         };
@@ -148,8 +195,8 @@ impl Output {
                         normalize_label(obj["label"].as_str()?, labels)
                     })
                     .ok_or(invalid)?;
-                answer.text = label.into();
-                answer.label = Some(label.into());
+                answer.text = label;
+                answer.label = Some(label);
             }
             Self::JsonObject | Self::JsonSchema { .. } => {
                 let clean = clean_json(text);
@@ -163,7 +210,7 @@ impl Output {
                 if !valid {
                     return Err(invalid);
                 }
-                answer.text = clean.into();
+                answer.text = clean;
                 answer.json = Some(value);
             }
         }
@@ -314,6 +361,7 @@ fn matches_schema(schema: &Value, value: &Value, patterns: &Patterns) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn labels_match_gateway_rules() {
@@ -346,6 +394,10 @@ mod tests {
         assert_eq!(normalize_label("**Dog**", &labels), Some("**Dog**"));
         assert_eq!(normalize_label("dog.", &labels), None);
         assert_eq!(normalize_label("CAT.", &labels), Some("cat."));
+        let kelvin = ["K", "dog"].map(String::from);
+        assert_eq!(normalize_label("k", &kelvin), Some("K"));
+        let ambiguous = ["K", "K"].map(String::from);
+        assert_eq!(normalize_label("k", &ambiguous), None);
     }
 
     #[test]

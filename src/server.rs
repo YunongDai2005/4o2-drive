@@ -1,15 +1,16 @@
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Bytes, Incoming},
-    header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN, VARY},
+    header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue, ORIGIN, VARY},
     server::conn::http1,
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
+use serde::Deserialize;
 use serde_json::Value;
 use time::OffsetDateTime;
 use tokio::{
@@ -34,6 +35,7 @@ use wtransport::{
 use crate::{
     Drive, Error, WT_PATH,
     backend::Backend,
+    frame::Frame,
     state::{Config, State, Store},
 };
 
@@ -41,30 +43,30 @@ const MAX_BODY: usize = 256 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 type Reply = Response<Full<Bytes>>;
 
-fn reply(result: Result<Value, Error>) -> Reply {
+fn reply(result: Result<Bytes, Error>) -> Reply {
     let (status, value) = match result {
         Ok(value) => (StatusCode::OK, value),
-        Err(error) => error.reply(),
+        Err(error) => {
+            let (status, body) = error.reply();
+            (status, Bytes::from(body.to_string()))
+        }
     };
     Response::builder()
         .status(status)
-        .header(CONTENT_TYPE, "application/json")
-        .header("cache-control", "no-store")
-        .body(Full::new(Bytes::from(value.to_string())))
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
+        .body(Full::new(value))
         .unwrap()
 }
 
-async fn read_body(body: Incoming) -> Result<Bytes, Error> {
-    Ok(
-        timeout(READ_TIMEOUT, Limited::new(body, MAX_BODY).collect())
-            .await
-            .map_err(|_| Error::BadRequest)?
-            .map_err(|_| Error::BadRequest)?
-            .to_bytes(),
-    )
+async fn read_body(body: Incoming) -> Result<Frame, Error> {
+    timeout(READ_TIMEOUT, Frame::http(body, MAX_BODY, false))
+        .await
+        .map_err(|_| Error::BadRequest)?
+        .map_err(|_| Error::BadRequest)
 }
 
-async fn handle_http(req: Request<Incoming>, drive: &Drive) -> Result<Value, Error> {
+async fn handle_http(req: Request<Incoming>, drive: &Drive) -> Result<Bytes, Error> {
     let (parts, body) = req.into_parts();
     let auth = parts
         .headers
@@ -75,13 +77,14 @@ async fn handle_http(req: Request<Incoming>, drive: &Drive) -> Result<Value, Err
         return Err(Error::Unauthorized);
     }
     let state = drive.authenticate(auth).await?;
-    let bytes = read_body(body).await?;
+    let frame = read_body(body).await?;
     match (parts.method, parts.uri.path()) {
         (Method::GET, "/v1/status") => drive.status(&state).await,
         (Method::POST, "/v1/run") => {
-            drive
-                .run(serde_json::from_slice(&bytes).map_err(|_| Error::BadRequest)?)
-                .await
+            drop(state);
+            let job = serde_json::from_slice(frame.bytes()).map_err(|_| Error::BadRequest)?;
+            drop(frame);
+            drive.run(job).await
         }
         _ => Err(Error::NotFound),
     }
@@ -115,7 +118,7 @@ async fn http(req: Request<Incoming>, drive: Arc<Drive>) -> Result<Reply, Infall
     };
     response
         .headers_mut()
-        .insert(VARY, "Origin".parse().unwrap());
+        .insert(VARY, HeaderValue::from_static("Origin"));
     if let Some(origin) = origin {
         response
             .headers_mut()
@@ -124,7 +127,12 @@ async fn http(req: Request<Incoming>, drive: Arc<Drive>) -> Result<Reply, Infall
     Ok(response)
 }
 
-async fn serve_http(io: impl AsyncRead + AsyncWrite + Unpin, drive: Arc<Drive>) {
+// Share Hyper's protocol machinery between plain and TLS sockets. This is
+// a borrowed trait object, with no extra per-connection heap allocation.
+trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
+
+async fn serve_http(io: &mut dyn Socket, drive: Arc<Drive>) {
     let handler = service_fn(move |req| http(req, drive.clone()));
     // Hyper drops the pending service future on TCP EOF with half_close off.
     let _ = http1::Builder::new()
@@ -143,42 +151,93 @@ async fn rest(
     let slots = Arc::new(Semaphore::new(128));
     loop {
         let permit = slots.clone().acquire_owned().await?;
-        let (stream, _) = listener.accept().await?;
+        let (mut stream, _) = listener.accept().await?;
         let drive = drive.clone();
         let tls = tls.as_ref().map(|rx| rx.borrow().clone());
         tokio::spawn(async move {
             let _permit = permit;
             if let Some(tls) = tls {
-                if let Ok(Ok(stream)) = timeout(READ_TIMEOUT, tls.accept(stream)).await {
-                    serve_http(stream, drive).await;
+                if let Ok(Ok(mut stream)) = timeout(READ_TIMEOUT, tls.accept(stream)).await {
+                    serve_http(&mut stream, drive).await;
                 }
             } else {
-                serve_http(stream, drive).await;
+                serve_http(&mut stream, drive).await;
             }
         });
     }
 }
 
-async fn read_request(mut recv: RecvStream) -> Result<Value, Error> {
-    let mut bytes = Vec::new();
-    let mut buf = [0; 8192];
-    while let Some(n) = recv.read(&mut buf).await.map_err(|_| Error::BadRequest)? {
-        if bytes.len() + n > MAX_BODY {
-            return Err(Error::BadRequest);
-        }
-        bytes.extend_from_slice(&buf[..n]);
-    }
-    serde_json::from_slice(&bytes).map_err(|_| Error::BadRequest)
+// Accept only the exact object form on this path. Additional fields,
+// duplicates or type errors go through the fully checked v1 Value path.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WireRun {
+    token: String,
+    op: String,
+    request_id: String,
+    task_id: String,
+    revision: u64,
+    system_prompt: String,
+    input: String,
+    max_tokens: u32,
+    output: crate::output::Output,
+    budget_ms: i64,
+    require_local_only: bool,
 }
 
-async fn dispatch(recv: RecvStream, drive: &Drive) -> Result<Value, Error> {
-    let message = timeout(READ_TIMEOUT, read_request(recv))
+impl WireRun {
+    fn job(self) -> crate::RunRequest {
+        crate::RunRequest {
+            request_id: self.request_id,
+            task_id: self.task_id,
+            revision: self.revision,
+            system_prompt: self.system_prompt,
+            input: self.input,
+            max_tokens: self.max_tokens,
+            output: self.output,
+            budget_ms: self.budget_ms,
+            require_local_only: self.require_local_only,
+        }
+    }
+}
+
+async fn read_request(mut recv: RecvStream) -> Result<Frame, Error> {
+    let mut frame = Frame::default();
+    while let Some(chunk) = recv
+        .quic_stream_mut()
+        .read_chunk(MAX_BODY + 1, true)
+        .await
+        .map_err(|_| Error::BadRequest)?
+    {
+        frame
+            .push(chunk.bytes, MAX_BODY, 0)
+            .map_err(|_| Error::BadRequest)?;
+    }
+    Ok(frame)
+}
+
+async fn dispatch(recv: RecvStream, drive: &Drive) -> Result<Bytes, Error> {
+    let frame = timeout(READ_TIMEOUT, read_request(recv))
         .await
         .map_err(|_| Error::BadRequest)??;
+    // A normal call never builds a serde_json::Value tree for the envelope.
+    // For status, duplicate fields and ill-typed jobs retain v1's semantics:
+    // parse the full JSON, authenticate, then check operation and job fields.
+    if frame.bytes().iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
+        && let Ok(run) = serde_json::from_slice::<WireRun>(frame.bytes())
+        && run.op == "run"
+    {
+        drop(frame);
+        drive.authenticate(Some(&run.token)).await?;
+        return drive.run(run.job()).await;
+    }
+    let message: Value = serde_json::from_slice(frame.bytes()).map_err(|_| Error::BadRequest)?;
+    drop(frame);
     let state = drive.authenticate(message["token"].as_str()).await?;
     match message["op"].as_str() {
         Some("status") => drive.status(&state).await,
         Some("run") => {
+            drop(state);
             drive
                 .run(serde_json::from_value(message).map_err(|_| Error::BadRequest)?)
                 .await
@@ -198,11 +257,12 @@ async fn stream(mut send: SendStream, recv: RecvStream, drive: Arc<Drive>) {
     let value = result.unwrap_or_else(|error| {
         let (status, mut body) = error.reply();
         body["status"] = status.as_u16().into();
-        body
+        Bytes::from(body.to_string())
     });
     let _ = timeout(READ_TIMEOUT, async {
-        send.write_all(value.to_string().as_bytes()).await?;
-        send.finish().await
+        if send.quic_stream_mut().write_chunk(value).await.is_ok() {
+            let _ = send.finish().await;
+        }
     })
     .await;
 }
@@ -334,24 +394,14 @@ pub async fn serve(
     if state.needs_pairing {
         pairing_notice();
     }
-    let bundle = state.bundle()?;
+    let (config, device_id) = state.into_server()?;
     let drive = Arc::new(Drive {
-        store,
-        device_id: state.device_id,
+        store: Arc::new(store),
+        device_id,
         backend,
-        slots: Semaphore::new(state.config.max_concurrency),
-        config: state.config,
+        slots: Semaphore::new(config.max_concurrency),
+        config,
     });
-    println!(
-        "Listening on {} and {}{}",
-        bundle.http_loopback_url,
-        bundle.webtransport_url,
-        bundle
-            .https_url
-            .as_ref()
-            .map(|s| format!(" and {s}"))
-            .unwrap_or_default()
-    );
     let maintenance = async {
         loop {
             tokio::time::sleep(check_interval).await;

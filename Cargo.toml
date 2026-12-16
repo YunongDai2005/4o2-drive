@@ -14,13 +14,15 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
-clap = { version = "4", features = ["derive"] }
+clap_lex = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 regex-lite = "0.1.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http1", "tls12", "webpki-tokio"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+url = "2"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -29,8 +31,11 @@ tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-wtransport = { version = "0.7.2", default-features = false, features = ["ring"] }
+wtransport = { version = "0.7.2", default-features = false, features = ["ring", "quinn"] }
 x509-parser = "0.18"
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 
 [profile.release]
 opt-level = "s"
@@ -41,3 +46,17 @@ panic = "abort"
 
 [profile.dev]
 debug = 0
+
+# Optimize handshake, certificate and URL code for size. Keep transport,
+# inference envelopes and the JSON parser at the normal release setting.
+[profile.release.package.rustls]
+opt-level = "z"
+
+[profile.release.package.x509-parser]
+opt-level = "z"
+
+[profile.release.package.url]
+opt-level = "z"
+
+[profile.release.package.rcgen]
+opt-level = "z"

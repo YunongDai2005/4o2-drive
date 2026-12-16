@@ -674,6 +674,75 @@ async fn trusted_compat_verifies_selected_model_and_doctor_redacts_secrets() {
 }
 
 #[test]
+fn cli_preserves_help_precedence_and_exit_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, code) in [
+        (&["--version"][..], 0),
+        (&["help", "pair"], 0),
+        (&["help", ""], 2),
+        (&["--backend", "invalid", "init", "--help"], 0),
+        (&["--backend=invalid", "init", "--help"], 2),
+        (&["--backend", "invalid", "init"], 2),
+        (&["--model", "a", "--model", "b", "help", "init"], 0),
+        (&["init", "--model", "a", "--model", "b", "-h"], 2),
+        (&["init", "--max-concurrency", "0"], 1),
+        // If parsing regresses, the invalid bind must still prevent serving.
+        (
+            &[
+                "serve",
+                "--cert-check-seconds",
+                "0",
+                "--http-bind",
+                "0.0.0.0:0",
+            ],
+            2,
+        ),
+        (&["--json", "pair"], 2),
+        (&["rotate-token"], 1),
+    ] {
+        let out = Command::new(BIN)
+            .arg("--state-dir")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}");
+        assert!(!dir.path().join("state.json").exists());
+    }
+}
+
+#[test]
+fn cli_subcommand_overrides_parent_options_and_keeps_repeated_origins() {
+    let dir = tempfile::tempdir().unwrap();
+    cli(
+        &dir,
+        &[
+            "--model=old",
+            "--allow-origin",
+            "https://parent.example",
+            "--backend=openai-compat",
+            "--trust-local-compat",
+            "init",
+            "--model",
+            "new",
+            "--trust-local-compat=false",
+            "--allow-origin=https://one.example",
+            "--allow-origin",
+            "https://two.example",
+        ],
+    );
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    let config = &state["config"];
+    assert_eq!(config["model"], "new");
+    assert_eq!(config["backend"], "openai-compat");
+    assert_eq!(config["trust_local_compat"], false);
+    let origins = config["allowed_origins"].as_array().unwrap();
+    assert!(!origins.iter().any(|s| s == "https://parent.example"));
+    assert!(origins.ends_with(&[json!("https://one.example"), json!("https://two.example")]));
+}
+
+#[test]
 fn cli_rejects_insecure_settings_and_corrupt_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let rejects = |args: &[&str]| {
@@ -937,3 +1006,6 @@ fn legacy_server_cannot_silently_keep_a_revoked_token() {
         assert!(fresh[key] == legacy[key]);
     }
 }
+
+#[path = "cases/streams.rs"]
+mod streams;

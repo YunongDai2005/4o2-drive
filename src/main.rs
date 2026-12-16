@@ -1,18 +1,18 @@
+#![forbid(unsafe_code)]
 mod backend;
+mod cli;
+mod completion;
+mod frame;
 mod output;
 mod server;
 mod state;
 
 use anyhow::{Result, ensure};
-use clap::{Parser, Subcommand};
-use hyper::StatusCode;
-use serde::Deserialize;
+use cli::{Cli, Command};
+use hyper::{StatusCode, body::Bytes};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 use tokio::{
@@ -26,80 +26,6 @@ use state::{Config, State, Store};
 
 const PROTOCOL: &str = "4o2-drive.v1";
 const WT_PATH: &str = "/4o2-drive/v1";
-
-#[derive(Parser)]
-#[command(name = "4o2-drive", version, about = "Local and LAN compute for 4O2")]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
-    /// Private state directory (default ~/.config/4o2-drive)
-    #[arg(long, global = true)]
-    state_dir: Option<PathBuf>,
-    /// Device label, safe to display to paired apps
-    #[arg(long, global = true)]
-    device_name: Option<String>,
-    /// Add a serialized origin (repeat to add more)
-    #[arg(long, global = true)]
-    allow_origin: Vec<String>,
-    /// Override the advertised IPv4 address for wildcard listeners
-    #[arg(long, global = true)]
-    lan_ip: Option<Ipv4Addr>,
-    #[arg(long, global = true)]
-    model: Option<String>,
-    #[arg(long, value_enum, global = true)]
-    backend: Option<Kind>,
-    #[arg(long, global = true)]
-    upstream_url: Option<String>,
-    /// Loopback HTTP address (initially 127.0.0.1:14402)
-    #[arg(long, global = true)]
-    http_bind: Option<SocketAddr>,
-    /// QUIC address (initially 0.0.0.0:14403)
-    #[arg(long, global = true)]
-    wt_bind: Option<SocketAddr>,
-    /// Enable a TLS REST listener on this address
-    #[arg(long, global = true)]
-    https_bind: Option<SocketAddr>,
-    /// Server certificate chain PEM for HTTPS only (defaults to the device leaf)
-    #[arg(long, global = true, requires = "https_key")]
-    https_cert: Option<PathBuf>,
-    /// Private key PEM for HTTPS only
-    #[arg(long, global = true, requires = "https_cert")]
-    https_key: Option<PathBuf>,
-    /// DNS name advertised for a custom HTTPS certificate
-    #[arg(long, global = true)]
-    https_host: Option<String>,
-    /// Disable a previously configured TLS REST listener
-    #[arg(long, global = true, conflicts_with = "https_bind")]
-    no_https: bool,
-    /// Attest that the selected loopback OpenAI-compatible service runs this model locally
-    #[arg(long, global=true, num_args=0..=1, require_equals=true, default_missing_value="true")]
-    trust_local_compat: Option<bool>,
-    /// Maximum simultaneous model calls (initially 2)
-    #[arg(long, global = true)]
-    max_concurrency: Option<usize>,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// Create or update private device state
-    Init,
-    /// Print a secret pairing bundle and compact code
-    Pair {
-        /// Print only the minified PairingBundle
-        #[arg(long)]
-        json: bool,
-    },
-    /// Check the configured backend without sending prompts
-    Doctor,
-    /// Revoke all existing pairings, including while serving
-    RotateToken,
-    /// Start the HTTP and WebTransport listeners
-    Serve {
-        /// Seconds between certificate checks (1–3600)
-        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=3600))]
-        cert_check_seconds: u64,
-    },
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Error {
@@ -166,8 +92,29 @@ struct RunRequest {
     require_local_only: bool,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Header<'a> {
+    ok: bool,
+    protocol: &'static str,
+    request_id: &'a str,
+    device_id: &'a str,
+    backend_kind: Kind,
+    local_verified: bool,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Success<'a> {
+    #[serde(flatten)]
+    header: Header<'a>,
+    output_text: &'a str,
+    output_label: Option<&'a str>,
+    output_json: Option<Value>,
+    elapsed_ms: u128,
+}
+
 struct Drive {
-    store: Store,
+    store: Arc<Store>,
     device_id: String,
     config: Config,
     backend: Backend,
@@ -193,13 +140,14 @@ impl Drive {
         }
     }
 
-    async fn status(&self, state: &State) -> Result<Value, Error> {
-        state
+    async fn status(&self, state: &State) -> Result<Bytes, Error> {
+        let value = state
             .status(self.backend.status().await, OffsetDateTime::now_utc())
-            .map_err(|_| Error::Backend)
+            .map_err(|_| Error::Backend)?;
+        Ok(Bytes::from(value.to_string()))
     }
 
-    async fn run(&self, mut req: RunRequest) -> Result<Value, Error> {
+    async fn run(&self, mut req: RunRequest) -> Result<Bytes, Error> {
         let start = Instant::now();
         if req.request_id.is_empty()
             || req.task_id.is_empty()
@@ -210,26 +158,70 @@ impl Drive {
         }
         let budget = Duration::from_millis(req.budget_ms.clamp(250, 30000) as u64);
         // Keep admission, metadata checks and generation in this request's
-        // future. Cancellation drops both the permit and any reqwest I/O.
-        let (answer, local) = timeout(budget, async {
-            let _permit = self.slots.acquire().await.map_err(|_| Error::Backend)?;
+        // future. Cancellation drops both the permit and upstream I/O.
+        timeout(budget, async {
+            let permit = self.slots.acquire().await.map_err(|_| Error::Backend)?;
             req.output.check()?;
-            self.backend.run(&req).await
+            let (frame, local) = self.backend.run(&mut req).await?;
+            let header = Header {
+                ok: true,
+                protocol: PROTOCOL,
+                request_id: &req.request_id,
+                device_id: &self.device_id,
+                backend_kind: self.backend.kind,
+                local_verified: local,
+            };
+            let (content, span) = frame.content(self.backend.kind)?;
+            let decoded;
+            let answer = match content {
+                Cow::Owned(text) => {
+                    // Do not retain the escaped envelope during validation
+                    // and serialization of the already decoded answer.
+                    drop(frame);
+                    decoded = text;
+                    req.output.validate(&decoded)?
+                }
+                Cow::Borrowed(text) => {
+                    let answer = req.output.validate(text)?;
+                    if matches!(req.output, Output::Text)
+                        && let Some(range) = span
+                    {
+                        drop(permit);
+                        return header.wrap_text(frame, range, start.elapsed().as_millis());
+                    }
+                    answer
+                }
+            };
+            drop(permit);
+            let elapsed_ms = start.elapsed().as_millis();
+            let reply = Success {
+                header,
+                output_text: answer.text,
+                output_label: answer.label,
+                output_json: answer.json,
+                elapsed_ms,
+            };
+            let mut bytes = Vec::with_capacity(reply.output_text.len() + 256);
+            serde_json::to_writer(&mut bytes, &reply).map_err(|_| Error::Backend)?;
+            Ok(Bytes::from(bytes))
         })
         .await
-        .map_err(|_| Error::Timeout)??;
-        Ok(
-            json!({"ok":true,"protocol":PROTOCOL,"requestId":req.request_id,
-            "deviceId":self.device_id, "backendKind":self.backend.kind, "localVerified":local,
-            "outputText":answer.text,"outputLabel":answer.label,"outputJson":answer.json,
-            "elapsedMs":start.elapsed().as_millis()}),
-        )
+        .map_err(|_| Error::Timeout)?
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args = Cli::parse();
+// Only serve and doctor need an event loop. Keep parallelism for concurrent
+// validation and TLS without starting one worker per core for a two-slot drive.
+fn runtime(workers: usize) -> std::io::Result<tokio::runtime::Runtime> {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cores.min(workers))
+        .enable_all()
+        .build()
+}
+
+fn main() -> Result<()> {
+    let (args, command) = Cli::parse();
     let store = Store::open(args.state_dir)?;
     let update = store.lock_updates()?;
     let owner = store.try_own()?;
@@ -239,7 +231,7 @@ async fn main() -> Result<()> {
         store.load()?
     } else {
         ensure!(
-            offline && !matches!(args.command, Command::RotateToken),
+            offline && !matches!(command, Command::RotateToken),
             "no device state, run init first"
         );
         State::new()?
@@ -303,7 +295,7 @@ async fn main() -> Result<()> {
     if let Some(trust) = args.trust_local_compat {
         config.trust_local_compat = trust;
     }
-    if matches!(args.command, Command::RotateToken) {
+    if matches!(command, Command::RotateToken) {
         ensure!(
             *config == previous && args.lan_ip.is_none(),
             "rotate-token cannot change settings"
@@ -319,33 +311,32 @@ async fn main() -> Result<()> {
     }
     ensure!(
         offline
-            || (matches!(args.command, Command::Pair { .. } | Command::Doctor)
-                && *config == previous),
+            || (matches!(command, Command::Pair { .. } | Command::Doctor) && *config == previous),
         "stop serve before changing configuration"
     );
     config.validate()?;
     let backend = Backend::new(config)?;
     let refresh =
-        offline && (!exists || *config != previous || !matches!(args.command, Command::Doctor));
+        offline && (!exists || *config != previous || !matches!(command, Command::Doctor));
+    drop(previous);
     if refresh {
         state.refresh(OffsetDateTime::now_utc())?;
     }
-    if let Command::Serve { cert_check_seconds } = args.command {
-        return server::serve(
+    if let Command::Serve { cert_check_seconds } = command {
+        return runtime(state.config.max_concurrency.max(2))?.block_on(server::serve(
             state,
             store,
             update,
             backend,
             Duration::from_secs(cert_check_seconds),
-        )
-        .await;
+        ));
     }
     // An address override during serve applies only to the exported bundle.
     let bundle = match args.lan_ip {
         Some(ip) if !offline => state.bundle_for(ip)?,
         _ => state.bundle()?,
     };
-    let acknowledge = matches!(args.command, Command::Pair { .. }) && state.needs_pairing;
+    let acknowledge = matches!(command, Command::Pair { .. }) && state.needs_pairing;
     if acknowledge {
         state.needs_pairing = false;
     }
@@ -354,7 +345,7 @@ async fn main() -> Result<()> {
     }
     drop(update);
     drop(owner);
-    match args.command {
+    match command {
         Command::Init => println!(
             "Initialized {}. Use 4o2-drive pair to pair an app.",
             bundle.device_id
@@ -372,7 +363,10 @@ async fn main() -> Result<()> {
             );
         }
         Command::Doctor => {
-            let mut status = state.status(backend.status().await, OffsetDateTime::now_utc())?;
+            let mut status = state.status(
+                runtime(1)?.block_on(backend.status()),
+                OffsetDateTime::now_utc(),
+            )?;
             status["httpLoopbackUrl"] = json!(bundle.http_loopback_url);
             status["httpsUrl"] = json!(bundle.https_url);
             status["webtransportUrl"] = json!(bundle.webtransport_url);
@@ -385,4 +379,26 @@ async fn main() -> Result<()> {
         Command::Serve { .. } | Command::RotateToken => unreachable!(),
     }
     Ok(())
+}
+
+impl Header<'_> {
+    fn wrap_text(
+        &self,
+        frame: frame::Frame,
+        range: frame::Quoted,
+        elapsed_ms: u128,
+    ) -> Result<Bytes, Error> {
+        let mut envelope = Vec::with_capacity(256);
+        serde_json::to_writer(&mut envelope, self).map_err(|_| Error::Backend)?;
+        if envelope.pop() != Some(b'}') {
+            return Err(Error::Backend);
+        }
+        envelope.extend_from_slice(br#","outputText":"#);
+        let split = envelope.len();
+        envelope.extend_from_slice(br#","outputLabel":null,"outputJson":null,"elapsedMs":"#);
+        serde_json::to_writer(&mut envelope, &elapsed_ms).map_err(|_| Error::Backend)?;
+        envelope.push(b'}');
+        let (head, tail) = envelope.split_at(split);
+        Ok(frame.wrap(range, head, tail))
+    }
 }
