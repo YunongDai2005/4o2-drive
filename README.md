@@ -66,6 +66,16 @@ The default limit is two simultaneous engine calls with a 120-second deadline. S
 - HTTP stays on loopback port 14402. The default WebTransport listener uses UDP port 14403 on all interfaces. Use `--lan-ip` to select the advertised IPv4 address. For LAN connections choose an appropriate bind address and allow the app's exact origin with `--allow-origin https://app.example`. Defaults include https://4o2.org and HTTP localhost or 127.0.0.1 on any port. Browser permissions and network reachability still apply.
 - Drive checks its WebTransport certificate every five minutes and renews it below 48 hours of remaining validity. Re-pair clients when the pin changes. `doctor` and status report the expiry and current pin. For ordinary HTTPS use `--https-bind` with `--https-cert`, `--https-key` and `--https-host` for your trusted certificate. Restart after replacing those files. Use `--no-https` to turn the listener off.
 
+## Optional Rust library
+
+Build with `cargo build --lib --locked --offline`. A trusted host can import these modules from `o4o2_drive`. They add no listener, pairing step or background job.
+
+- `rotation` offers a local nearest-prototype `guest`, shortest-path `match_path` and a prepaid `Book`. Save the rotation atomically before consuming a dispatch permit. Never restart from an older balance.
+- `prefix` schedules acknowledgements for a tariff with rebates. Pin distinct Ed25519 roles and a fresh 32-byte operation. Accept only delivered bytes, persist the latest 165-byte proof and settle the operation once.
+- `q1` pins a witness policy, verifies signed range pages and calculates exposure with partial stop reports. Reserve the initial bound. Serialize each witness and executor bitmap in durable storage before authorizing work. Keep the residual liability for outstanding pages.
+
+The matching JavaScript imports are [/zerosum.mjs](https://4o2.org/zerosum.mjs), [/prefix.mjs](https://4o2.org/prefix.mjs) and [/q1.mjs](https://4o2.org/q1.mjs). The signed examples in `tests/vectors` use public test seeds. Bring your own keys and authenticated storage for paid use.
+
 ## Build and verify
 
 Use Rust 1.89 or newer. Build with `cargo build --locked --release`. Run `cargo test --locked`, `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings`. For Chrome, set `SDK` to the V2 module directory and `CHROME` to the browser executable. Run `node tests/chrome.mjs target/release/4o2-drive` with `BACKEND` set to each engine kind. Tests use temporary device directories and loopback fixtures.
