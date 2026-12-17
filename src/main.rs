@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod backend;
 mod cli;
+mod link;
 mod server;
 mod state;
 
@@ -9,7 +10,7 @@ use cli::{Cli, Command};
 use hyper::{StatusCode, body::Bytes};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use subtle::ConstantTimeEq;
+
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 
@@ -72,22 +73,19 @@ struct Drive {
     config: Config,
     backend: Backend,
     slots: Arc<Semaphore>,
+    links: link::Links,
 }
 
 impl Drive {
     // Authenticate each request, even on an established connection. Never fall
     // back to the startup token if the private snapshot is missing or unreadable.
-    async fn authenticate(&self, token: Option<&str>) -> Result<State, Error> {
-        let token = token.ok_or(Error::Unauthorized)?;
+    async fn snapshot(&self) -> Result<State, Error> {
         let store = self.store.clone();
         let state = tokio::task::spawn_blocking(move || store.load())
             .await
             .map_err(|_| Error::Unauthorized)?
             .map_err(|_| Error::Unauthorized)?;
-        if state.device_id == self.device_id
-            && state.config == self.config
-            && bool::from(state.token.as_bytes().ct_eq(token.as_bytes()))
-        {
+        if state.device_id == self.device_id && state.config == self.config {
             Ok(state)
         } else {
             Err(Error::Unauthorized)
@@ -130,6 +128,14 @@ fn main() -> Result<()> {
     };
     let config = &mut state.config;
     let previous = config.clone();
+    // The interactive first run is a same-computer action. Keep existing
+    // profiles intact and require an explicit address to expose a new one.
+    if !exists && matches!(command, Command::Serve { confirm: true, .. }) && args.wt_bind.is_none()
+    {
+        let ip = args.lan_ip.unwrap_or(std::net::Ipv4Addr::LOCALHOST);
+        config.wt_bind.set_ip(ip.into());
+        config.lan_ip = Some(ip);
+    }
     if let Some(name) = args.device_name {
         config.device_name = name;
     }
@@ -187,6 +193,23 @@ fn main() -> Result<()> {
     if let Some(trust) = args.trust_local_compat {
         config.trust_local_compat = trust;
     }
+    if matches!(command, Command::Ticket) {
+        ensure!(
+            !offline && *config == previous && args.lan_ip.is_none(),
+            "start Drive first"
+        );
+        return link::ticket(&state);
+    }
+    if let Command::Invite { origin } = &command {
+        ensure!(
+            !offline && *config == previous && args.lan_ip.is_none(),
+            "run serve first and keep its settings"
+        );
+        let ticket = link::invite(&mut state, origin)?;
+        store.save(&state)?;
+        println!("{ticket}");
+        return Ok(());
+    }
     if matches!(command, Command::RotateToken) {
         ensure!(
             *config == previous && args.lan_ip.is_none(),
@@ -198,7 +221,7 @@ fn main() -> Result<()> {
         );
         state.rotate_token()?;
         store.save(&state)?;
-        println!("All previous tokens revoked. Run 4o2-drive pair and re-pair each trusted app.");
+        println!("All previous tokens revoked. Link each trusted app again.");
         return Ok(());
     }
     ensure!(
@@ -214,13 +237,19 @@ fn main() -> Result<()> {
     if refresh {
         state.refresh(OffsetDateTime::now_utc())?;
     }
-    if let Command::Serve { cert_check_seconds } = command {
+    if let Command::Serve {
+        cert_check_seconds,
+        confirm,
+    } = command
+    {
+        state.start_links()?;
         return runtime(state.config.max_concurrency.max(2))?.block_on(server::serve(
             state,
             store,
             update,
             backend,
             Duration::from_secs(cert_check_seconds),
+            confirm,
         ));
     }
     // An address override during serve applies only to the exported bundle.
@@ -239,7 +268,7 @@ fn main() -> Result<()> {
     drop(owner);
     match command {
         Command::Init => println!(
-            "Initialized {}. Use 4o2-drive pair to pair an app.",
+            "Initialized {}. Start 4o2-drive serve --confirm to link a local app.",
             bundle.device_id
         ),
         Command::Pair { json: true } => println!("{}", serde_json::to_string(&bundle)?),
@@ -268,7 +297,9 @@ fn main() -> Result<()> {
                 "check your engine, upstream URL and model ID"
             );
         }
-        Command::Serve { .. } | Command::RotateToken => unreachable!(),
+        Command::Serve { .. } | Command::Invite { .. } | Command::RotateToken | Command::Ticket => {
+            unreachable!()
+        }
     }
     Ok(())
 }

@@ -16,7 +16,7 @@
       --http-bind <HTTP_BIND>
           Loopback HTTP address (initially 127.0.0.1:14402)
       --wt-bind <WT_BIND>
-          QUIC address (initially 0.0.0.0:14403)
+          QUIC address (new serve --confirm uses 127.0.0.1:14403, otherwise 0.0.0.0:14403)
       --https-bind <HTTPS_BIND>
           Enable a TLS REST listener on this address
       --https-cert <HTTPS_CERT>

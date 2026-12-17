@@ -39,7 +39,7 @@ exe = "4o2-drive.exe" if "windows" in target else "4o2-drive"
 binary = Path(os.getenv("CARGO_TARGET_DIR", "target")) / target / "release" / exe
 if os.fsencode(Path.home()) in binary.read_bytes():
     sys.exit("Release binary contains the build user's home path")
-files = {exe: binary, "README.md": Path("README.md")}
+files = {exe: binary, "README.md": Path("README.md"), "LICENSE": Path("LICENSE")}
 if "windows" not in target:
     for script in ("scripts/install.sh", "scripts/uninstall.sh"):
         files[script] = Path(script)
@@ -67,7 +67,7 @@ with tempfile.TemporaryDirectory(dir=dist) as tmp:
         for dest, src in files.items():
             # Explicit metadata keeps local usernames and extended attributes out.
             member = tarfile.TarInfo(f"{name}/{dest}")
-            member.mode = 0o644 if dest == "README.md" else 0o755
+            member.mode = 0o644 if dest in ("README.md", "LICENSE") else 0o755
             member.size = src.stat().st_size
             with src.open("rb") as stream:
                 tar.addfile(member, stream)

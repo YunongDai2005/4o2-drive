@@ -37,6 +37,7 @@ const ORIGIN: &str = "https://game.example";
 #[derive(Default)]
 struct Mock {
     requests: Mutex<Vec<(String, Value)>>,
+    early: std::sync::atomic::AtomicBool,
     started: Notify,
     cancelled: Notify,
 }
@@ -68,6 +69,11 @@ impl Mock {
     ) -> Result<Response<Full<Bytes>>, Infallible> {
         let path = req.uri().path().to_owned();
         assert!(!req.headers().contains_key("authorization"));
+        if self.early.load(std::sync::atomic::Ordering::Relaxed) {
+            req.into_body().frame().await.unwrap().unwrap();
+            self.started.notify_one();
+            return Ok(Response::new(Full::new(Bytes::from_static(b"first"))));
+        }
         let bytes = req.into_body().collect().await.unwrap().to_bytes();
         if path == "/" {
             return Ok(Response::new(Full::new(bytes)));
@@ -945,5 +951,33 @@ fn legacy_server_cannot_silently_keep_a_revoked_token() {
     assert!(fresh["token"] != legacy["token"]);
     for key in ["device_id", "cert", "key", "config"] {
         assert!(fresh[key] == legacy[key]);
+    }
+}
+
+#[tokio::test]
+async fn raw_early_answer_cannot_finish_a_broken_http_upload() {
+    use tokio::io::AsyncReadExt;
+    let f = Fixture::start("demo", &["--backend", "raw"]).await;
+    f.mock
+        .early
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut tcp = TcpStream::connect(f.http("").trim_start_matches("http://"))
+        .await
+        .unwrap();
+    let req = format!(
+        "POST /v2/invoke/bytes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n",
+        f.token()
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    timeout(WAIT, f.mock.started.notified()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Malformed final chunk after the engine returned its whole response.
+    let _ = tcp.write_all(b"z\r\n").await;
+    let mut bytes = Vec::new();
+    let _ = timeout(WAIT, tcp.read_to_end(&mut bytes)).await.unwrap();
+    let response = String::from_utf8_lossy(&bytes).to_lowercase();
+    if response.starts_with("http/1.1 200") {
+        assert!(response.contains("transfer-encoding: chunked"));
+        assert!(!response.contains("\r\n0\r\n\r\n"));
     }
 }
