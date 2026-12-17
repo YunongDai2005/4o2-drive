@@ -1,8 +1,9 @@
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use futures_util::stream::try_unfold;
-use http_body_util::{BodyExt, StreamBody};
+use http_body_util::{BodyExt, Limited, StreamBody};
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Frame, Incoming},
@@ -11,6 +12,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
+use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -67,8 +69,7 @@ fn reply(result: Result<Output, Error>) -> Reply {
 
 // HTTP and QUIC share admission. The permit follows the response body, so
 // even a slow reader occupies just one slot and cannot queue more upstream work.
-async fn invoke(drive: &Drive, token: Option<&str>, code: u8, body: Body) -> Result<Output, Error> {
-    let state = drive.authenticate(token).await?;
+async fn invoke(drive: &Drive, state: State, code: u8, body: Body) -> Result<Output, Error> {
     if code == 0 {
         return Ok((3, full(drive.status(&state).await?)));
     }
@@ -96,8 +97,47 @@ fn guard(stream: Body, permit: tokio::sync::OwnedSemaphorePermit, deadline: Inst
     StreamBody::new(guarded).boxed_unsync()
 }
 
-async fn handle_http(req: Request<Incoming>, drive: &Drive) -> Result<Output, Error> {
+fn bearer(state: &State, token: &[u8]) -> Result<(), Error> {
+    if !bool::from(state.token.as_bytes().ct_eq(token)) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+
+async fn handle_http(req: Request<Incoming>, drive: &Drive, plain: bool) -> Result<Output, Error> {
     let (parts, body) = req.into_parts();
+    if parts.uri.query().is_some() {
+        return Err(Error::BadRequest);
+    }
+    let origin = parts
+        .headers
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(Error::OriginDenied);
+    let local = plain
+        && parts
+            .headers
+            .get(hyper::header::HOST)
+            .is_some_and(|v| v == &drive.config.http_bind.to_string());
+    if parts.method == Method::POST && matches!(parts.uri.path(), "/v2/link" | "/v2/proof") {
+        if !local {
+            return Err(Error::OriginDenied);
+        }
+        let claim = parts.uri.path() == "/v2/link";
+        // An absent origin can only use the native proof domain. Enrollment
+        // requires an actual allowed browser origin.
+        let origin = if claim {
+            origin?
+        } else {
+            origin.unwrap_or_default()
+        };
+        let data = timeout(READ_TIMEOUT, Limited::new(body, 20).collect())
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(|_| Error::BadRequest)?
+            .to_bytes();
+        return Ok((0, full(drive.local_link(origin, claim, &data).await?)));
+    }
     if parts.headers.get_all(AUTHORIZATION).iter().count() != 1 {
         return Err(Error::Unauthorized);
     }
@@ -105,26 +145,36 @@ async fn handle_http(req: Request<Incoming>, drive: &Drive) -> Result<Output, Er
         .headers
         .get(AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "));
-    if parts.uri.query().is_some() {
-        return Err(Error::BadRequest);
-    }
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .ok_or(Error::Unauthorized)?;
     let code = match (parts.method, parts.uri.path()) {
         (Method::GET, "/v2/status") => 0,
         (Method::POST, "/v2/invoke/text") => 1,
         (Method::POST, "/v2/invoke/bytes") => 2,
         _ => return Err(Error::NotFound),
     };
+    let state = drive.snapshot().await?;
+    if let Some(value) = auth.strip_prefix("lnk_") {
+        if !local || value.len() != 68 {
+            return Err(Error::Unauthorized);
+        }
+        let proof = B64.decode(value).map_err(|_| Error::Unauthorized)?;
+        drive
+            .links
+            .verify(&state, origin.unwrap_or_default(), false, code, &proof)?;
+    } else {
+        bearer(&state, auth.as_bytes())?;
+    }
     invoke(
         drive,
-        auth,
+        state,
         code,
         body.map_err(std::io::Error::other).boxed_unsync(),
     )
     .await
 }
 
-async fn http(req: Request<Incoming>, drive: Arc<Drive>) -> Result<Reply, Infallible> {
+async fn http(req: Request<Incoming>, drive: Arc<Drive>, plain: bool) -> Result<Reply, Infallible> {
     let origin = req.headers().get(ORIGIN).cloned();
     if let Some(origin) = &origin
         && (req.headers().get_all(ORIGIN).iter().count() != 1
@@ -145,7 +195,7 @@ async fn http(req: Request<Incoming>, drive: Arc<Drive>) -> Result<Reply, Infall
             .body(full(""))
             .unwrap()
     } else {
-        reply(handle_http(req, &drive).await)
+        reply(handle_http(req, &drive, plain).await)
     };
     response
         .headers_mut()
@@ -163,8 +213,8 @@ async fn http(req: Request<Incoming>, drive: Arc<Drive>) -> Result<Reply, Infall
 trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
 
-async fn serve_http(io: &mut dyn Socket, drive: Arc<Drive>) {
-    let handler = service_fn(move |req| http(req, drive.clone()));
+async fn serve_http(io: &mut dyn Socket, drive: Arc<Drive>, plain: bool) {
+    let handler = service_fn(move |req| http(req, drive.clone(), plain));
     // Hyper drops the pending service future on TCP EOF with half_close off.
     let _ = http1::Builder::new()
         .half_close(false)
@@ -189,28 +239,34 @@ async fn rest(
             let _permit = permit;
             if let Some(tls) = tls {
                 if let Ok(Ok(mut stream)) = timeout(READ_TIMEOUT, tls.accept(stream)).await {
-                    serve_http(&mut stream, drive).await;
+                    serve_http(&mut stream, drive, false).await;
                 }
             } else {
-                serve_http(&mut stream, drive).await;
+                serve_http(&mut stream, drive, true).await;
             }
         });
     }
 }
 
-// One stream per call. The first byte selects status, text or the pinned
-// byte endpoint. Exactly 51 ASCII bytes authenticate this stream. FIN ends
+// One stream per call. A one-byte operation selects the interpretation
+// of its 51-byte credential (legacy ASCII or binary proof). FIN ends
 // the opaque payload. No body-length allocation or per-chunk framing.
-async fn dispatch(mut recv: RecvStream, drive: &Drive) -> Result<Output, Error> {
+async fn dispatch(
+    mut recv: RecvStream,
+    drive: &Drive,
+    origin: Option<&str>,
+    update: &mut Vec<u8>,
+) -> Result<Output, Error> {
     let mut head = [0; 52];
     timeout(READ_TIMEOUT, recv.read_exact(&mut head))
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(|_| Error::BadRequest)?;
-    let token = std::str::from_utf8(&head[1..]).ok();
+    let token = &head[1..];
+    let code = head[0];
     // Consume the status FIN. Dropping recv early sends STOP_SENDING and
     // races a browser waiting for acknowledgement of writer.close().
-    if head[0] == 0 {
+    if matches!(code, 0 | 3) {
         if timeout(READ_TIMEOUT, recv.read(&mut [0u8; 1]))
             .await
             .map_err(|_| Error::Timeout)?
@@ -219,26 +275,55 @@ async fn dispatch(mut recv: RecvStream, drive: &Drive) -> Result<Output, Error> 
         {
             return Err(Error::BadRequest);
         }
-        return invoke(drive, token, 0, full("")).await;
+        if code == 3 {
+            return Ok((
+                0,
+                full(
+                    drive
+                        .redeem(origin.ok_or(Error::OriginDenied)?, token)
+                        .await?,
+                ),
+            ));
+        }
     }
+    let state = drive.snapshot().await?;
+    let op = if matches!(code, 4 | 5) {
+        let op = code - 3;
+        drive
+            .links
+            .verify(&state, origin.ok_or(Error::OriginDenied)?, true, op, token)?;
+        let pins = state.pins().map_err(|_| Error::Unauthorized)?;
+        // Piggyback the new window only on a change. Never retry the call.
+        if token[12..19] != pins[..7] {
+            update.push((pins.len() / 32) as u8);
+            update.extend(pins);
+        }
+        op
+    } else {
+        bearer(&state, token)?;
+        if code == 0 {
+            return invoke(drive, state, 0, full("")).await;
+        }
+        code
+    };
     let stream = try_unfold(recv, |mut recv| async move {
         let next = recv.quic_stream_mut().read_chunk(64 * 1024, true).await?;
         Ok::<_, std::io::Error>(next.map(|c| (Frame::data(c.bytes), recv)))
     });
-    invoke(
-        drive,
-        token,
-        head[0],
-        StreamBody::new(stream).boxed_unsync(),
-    )
-    .await
+    invoke(drive, state, op, StreamBody::new(stream).boxed_unsync()).await
 }
 
-async fn stream(mut send: SendStream, recv: RecvStream, drive: Arc<Drive>) {
+async fn stream(
+    mut send: SendStream,
+    recv: RecvStream,
+    drive: Arc<Drive>,
+    origin: Option<Arc<str>>,
+) {
+    let mut update = Vec::new();
     let result = tokio::select! {
         biased;
         _=send.stopped()=>return,
-        result=dispatch(recv,&drive)=>result,
+        result=dispatch(recv,&drive,origin.as_deref(), &mut update)=>result,
     };
     let response = reply(result);
     let status = response.status().as_u16().to_be_bytes();
@@ -248,7 +333,16 @@ async fn stream(mut send: SendStream, recv: RecvStream, drive: Arc<Drive>) {
         .unwrap();
     let mut body = response.into_body();
     let transfer = async {
-        send.write_all(&[status[0], status[1], tag as u8]).await?;
+        let extended = status == 200u16.to_be_bytes() && !update.is_empty();
+        send.write_all(&[
+            status[0],
+            status[1],
+            tag as u8 | if extended { 128 } else { 0 },
+        ])
+        .await?;
+        if extended {
+            send.write_all(&update).await?;
+        }
         loop {
             let next = tokio::select! {
                 biased;
@@ -287,13 +381,15 @@ async fn session(
         request.forbidden().await;
         return Ok(());
     }
+    let origin: Option<Arc<str>> = request.origin().map(Arc::from);
     let connection = request.accept().await?;
     while let Ok((send, recv)) = connection.accept_bi().await {
         let permit = streams.clone().acquire_owned().await?;
+        let origin = origin.clone();
         let drive = drive.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            stream(send, recv, drive).await;
+            stream(send, recv, drive, origin).await;
         });
     }
     Ok(())
@@ -329,7 +425,7 @@ fn https_acceptor(c: &Config, identity: Identity) -> Result<TlsAcceptor> {
 
 fn pairing_notice() {
     eprintln!(
-        "Device certificate rotated. Run 4o2-drive pair and re-pair pinned WebTransport clients before reconnecting."
+        "Certificate rotated. Linked apps follow the pin window. Refresh manual WebTransport codes with 4o2-drive pair."
     );
 }
 
@@ -374,7 +470,12 @@ pub async fn serve(
     update: std::fs::File,
     backend: Backend,
     check_interval: Duration,
+    confirm: bool,
 ) -> Result<()> {
+    let links = crate::link::Links::new(confirm)?;
+    if confirm {
+        state.enable_window()?;
+    }
     let leaf = identity(&state)?;
     let c = &mut state.config;
     let listener = TcpListener::bind(c.http_bind).await.context("HTTP bind")?;
@@ -398,8 +499,14 @@ pub async fn serve(
         pairing_notice();
     }
     let (config, device_id) = state.into_server()?;
+    if confirm {
+        eprintln!(
+            "Choose Link this computer in your trusted app. Check the site and six digits here."
+        );
+    }
     let drive = Arc::new(Drive {
         store: Arc::new(store),
+        links,
         device_id,
         backend,
         slots: Arc::new(Semaphore::new(config.max_concurrency)),

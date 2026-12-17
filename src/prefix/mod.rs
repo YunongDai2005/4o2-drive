@@ -82,7 +82,7 @@ impl Contract {
         let x = count.div_ceil(t.quantum);
         ensure(
             p[0] <= 1
-                && (complete || (count > 0 && x < t.ceiling() && count.is_multiple_of(t.quantum))),
+                && (complete || (count > 0 && x < t.units() && count.is_multiple_of(t.quantum))),
         )?;
         let amount = t.amount(x, complete)?;
         Ok(Claim {

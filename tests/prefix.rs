@@ -190,3 +190,14 @@ fn drop_in_buffered_drive_reply() {
     }
     assert_eq!(calls, 2);
 }
+
+#[test]
+fn units_and_maximum_debit_have_different_dimensions() {
+    for (floor, amount) in [(0, 18), (6, 17)] {
+        let wire = [1u32, 1, floor, 0, 3, 18, 5, 3, 3, 9, 1, (-2i32) as u32]
+            .map(u32::to_be_bytes)
+            .concat();
+        let curve = Curve::decode(&wire).unwrap();
+        assert_eq!((curve.units(), curve.ceiling()), (9, amount));
+    }
+}

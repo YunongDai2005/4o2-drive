@@ -1,4 +1,4 @@
-//! The CLI has only five commands and long options. Keep OS-native path
+//! The CLI uses subcommands and long options. Keep OS-native path
 //! values and split flags with clap_lex, without constructing a command tree.
 use clap_lex::RawArgs;
 use std::{
@@ -32,13 +32,22 @@ pub struct Cli {
 
 pub enum Command {
     Init,
-    Pair { json: bool },
+    Pair {
+        json: bool,
+    },
     Doctor,
     RotateToken,
-    Serve { cert_check_seconds: u64 },
+    Ticket,
+    Serve {
+        cert_check_seconds: u64,
+        confirm: bool,
+    },
+    Invite {
+        origin: String,
+    },
 }
 
-const COMMANDS: [(&str, &str); 6] = [
+const COMMANDS: [(&str, &str); 8] = [
     ("init", "Create or update private device state"),
     ("pair", "Print a secret pairing bundle and compact code"),
     (
@@ -48,6 +57,14 @@ const COMMANDS: [(&str, &str); 6] = [
     (
         "rotate-token",
         "Revoke all existing pairings, including while serving",
+    ),
+    (
+        "invite",
+        "Issue a one-use WebTransport invitation for an exact app origin",
+    ),
+    (
+        "ticket",
+        "Write one short-lived native call permit to a pipe",
     ),
     ("serve", "Start the HTTP and WebTransport listeners"),
     (
@@ -96,7 +113,8 @@ fn help(name: &str, missing: bool) -> ! {
     out.push_str("\nOptions:\n");
     match name {
         "pair" => out.push_str("      --json\n          Print only the minified PairingBundle\n"),
-        "serve" => out.push_str("      --cert-check-seconds <CERT_CHECK_SECONDS>\n          Seconds between certificate checks (1–3600) [default: 300]\n"),
+        "invite" => out.push_str("      --origin <ORIGIN>\n          Trusted app origin (default https://4o2.org)\n"),
+        "serve" => out.push_str("      --confirm\n          Allow local browser attachment with terminal confirmation\n      --cert-check-seconds <CERT_CHECK_SECONDS>\n          Seconds between certificate checks (1–3600) [default: 300]\n"),
         _ => {}
     }
     out.push_str(include_str!("options.txt"));
@@ -157,6 +175,8 @@ impl Cli {
         let mut opts = Self::default();
         let mut command = "";
         let mut json = false;
+        let mut confirm = false;
+        let mut origin = String::from("https://4o2.org");
         let mut cert_check_seconds = 300;
         // Global options are accepted on either side of a subcommand. As in
         // clap, the subcommand's values take precedence over the parent group.
@@ -206,7 +226,7 @@ impl Cli {
                     opts.allow_origin.clear();
                 }
                 seen.push(flag);
-            } else if matches!(flag, "no-https" | "trust-local-compat" | "json") {
+            } else if matches!(flag, "no-https" | "trust-local-compat" | "json" | "confirm") {
                 invalid(&format!("duplicate --{flag}"))
             }
             match flag {
@@ -217,6 +237,10 @@ impl Cli {
                 }
                 "no-https" if inline.is_none() => {
                     opts.no_https = true;
+                    continue;
+                }
+                "confirm" if command == "serve" && inline.is_none() => {
+                    confirm = true;
                     continue;
                 }
                 "json" if command == "pair" && inline.is_none() => {
@@ -250,6 +274,12 @@ impl Cli {
                     .filter(|n| (1..=3600).contains(n))
                     .unwrap_or_else(|| invalid("expected --cert-check-seconds in 1..=3600"));
                 continue;
+            } else if flag == "origin" && command == "invite" {
+                origin = value
+                    .to_str()
+                    .unwrap_or_else(|| invalid("invalid origin"))
+                    .to_owned();
+                continue;
             } else if opts.set_value(flag, value).is_some() {
                 continue;
             } else {
@@ -275,9 +305,14 @@ impl Cli {
         validate_group(&seen);
         let cmd = match command {
             "init" => Command::Init,
-            "serve" => Command::Serve { cert_check_seconds },
+            "serve" => Command::Serve {
+                cert_check_seconds,
+                confirm,
+            },
+            "invite" => Command::Invite { origin },
             "pair" => Command::Pair { json },
             "rotate-token" => Command::RotateToken,
+            "ticket" => Command::Ticket,
             "doctor" => Command::Doctor,
             _ => help("", true),
         };

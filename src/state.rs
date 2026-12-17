@@ -69,7 +69,7 @@ pub fn parse_pairing_code(code: &str) -> Result<PairingBundle> {
 
 // Validate rules when configuring. At request time compare serialized origins
 // directly, so URL normalization cannot turn a path or userinfo into a match.
-fn valid_origin(rule: &str) -> bool {
+pub(crate) fn valid_origin(rule: &str) -> bool {
     let origin = rule.strip_suffix(":*").unwrap_or(rule);
     let Ok(url) = url::Url::parse(origin) else {
         return false;
@@ -194,7 +194,7 @@ fn detect_ip() -> Ipv4Addr {
     local().unwrap_or(Ipv4Addr::LOCALHOST)
 }
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0u8; N];
     SystemRandom::new()
         .fill(&mut bytes)
@@ -217,6 +217,38 @@ pub struct State {
     sans: Vec<String>,
     cert: String,
     key: String,
+    // Private, independent P-256 leaves. Only their hashes leave this machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    future: Vec<Leaf>,
+    #[serde(default)]
+    pub link_key: String,
+    #[serde(default)]
+    pub boot: [u8; 16],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitation: Option<crate::link::Invitation>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Leaf {
+    cert: String,
+    key: String,
+}
+
+impl Leaf {
+    fn generate(now: OffsetDateTime, sans: &[String]) -> Result<Self> {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+        let mut params = CertificateParams::new(sans.to_vec())?;
+        params.distinguished_name = DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "4O2 Drive");
+        params.not_before = now - Duration::minutes(5);
+        params.not_after = now + Duration::days(13);
+        Ok(Self {
+            cert: STANDARD.encode(params.self_signed(&key)?.der()),
+            key: STANDARD.encode(key.serialize_der()),
+        })
+    }
 }
 
 fn new_token() -> Result<String> {
@@ -229,6 +261,8 @@ fn new_token() -> Result<String> {
 impl State {
     pub fn rotate_token(&mut self) -> Result<()> {
         self.token = new_token()?;
+        self.invitation = None;
+        self.link_key = STANDARD.encode(random::<32>()?);
         Ok(())
     }
 
@@ -243,7 +277,15 @@ impl State {
             sans: Vec::new(),
             cert: String::new(),
             key: String::new(),
+            future: Vec::new(),
+            link_key: String::new(),
+            boot: [0; 16],
+            invitation: None,
         })
+    }
+
+    pub fn address(&self) -> Ipv4Addr {
+        self.address
     }
 
     pub fn identity(&self) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -294,30 +336,82 @@ impl State {
         self.renew(now, self.sans.clone())
     }
 
+    // Start the next leaf at the 48-hour handoff, with 5 min of clock overlap.
+    // Advance through a sleep without ever extending the life of a certificate.
     fn renew(&mut self, now: OffsetDateTime, sans: Vec<String>) -> Result<bool> {
-        if self.sans == sans
-            && self.validity().is_ok_and(|(start, end)| {
-                start <= now.unix_timestamp()
-                    && end - start <= 14 * 86400
-                    && end - now.unix_timestamp() >= RENEW_BEFORE
-            })
-        {
+        let old = self.cert.clone();
+        let linked = !self.future.is_empty();
+        if self.sans != sans {
+            self.future.clear();
+            self.cert.clear();
+            self.sans = sans;
+        }
+        loop {
+            if let Ok((start, end)) = self.validity()
+                && start <= now.unix_timestamp()
+                && end - start <= 14 * 86400
+            {
+                if end - now.unix_timestamp() >= RENEW_BEFORE {
+                    break;
+                }
+                if !self.future.is_empty() {
+                    let next = self.future.remove(0);
+                    self.cert = next.cert;
+                    self.key = next.key;
+                    continue;
+                }
+            }
+            self.future.clear();
+            let leaf = Leaf::generate(now, &self.sans)?;
+            self.cert = leaf.cert;
+            self.key = leaf.key;
+            break;
+        }
+        if old == self.cert {
             return Ok(false);
         }
-        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-        let mut params = CertificateParams::new(sans.clone())?;
-        params.distinguished_name = DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(DnType::CommonName, "4O2 Drive");
-        params.not_before = now - Duration::minutes(5);
-        params.not_after = now + Duration::days(13);
-        let leaf = params.self_signed(&key)?;
-        self.needs_pairing = !self.cert.is_empty();
-        self.cert = STANDARD.encode(leaf.der());
-        self.key = STANDARD.encode(key.serialize_der());
-        self.sans = sans;
+        self.needs_pairing = !old.is_empty();
+        // Keep the small legacy snapshot until an app requests a window.
+        if linked {
+            self.fill_window()?;
+        }
         Ok(true)
+    }
+
+    fn fill_window(&mut self) -> Result<()> {
+        let handoff = OffsetDateTime::from_unix_timestamp(self.validity()?.1 - RENEW_BEFORE)?;
+        while self.future.len() < 8 {
+            let offset = Duration::days(11 * self.future.len() as i64);
+            self.future
+                .push(Leaf::generate(handoff + offset, &self.sans)?);
+        }
+        Ok(())
+    }
+
+    pub fn pins(&self) -> Result<Vec<u8>> {
+        let mut pins = Vec::new();
+        for cert in std::iter::once(&self.cert).chain(self.future.iter().map(|leaf| &leaf.cert)) {
+            pins.extend_from_slice(
+                digest::digest(&digest::SHA256, &STANDARD.decode(cert)?).as_ref(),
+            );
+        }
+        Ok(pins)
+    }
+
+    pub fn start_links(&mut self) -> Result<()> {
+        self.boot = random()?;
+        if self.link_key.is_empty() {
+            self.link_key = STANDARD.encode(random::<32>()?);
+        }
+        self.invitation = None;
+        Ok(())
+    }
+
+    pub fn enable_window(&mut self) -> Result<()> {
+        if self.future.is_empty() {
+            self.fill_window()?;
+        }
+        Ok(())
     }
 
     fn pin(&self) -> Result<String> {
@@ -365,8 +459,8 @@ impl State {
     }
 
     pub fn into_server(self) -> Result<(Config, String)> {
-        // The active leaf was just verified or renewed. Serving needs only
-        // addresses, not another key parse, certificate digest or token copy.
+        // The active leaf was just verified or renewed. Only the listener
+        // addresses are needed for the startup message.
         let (http, tls, wt) = self.endpoints(self.address)?;
         println!(
             "Listening on {http} and {wt}{}",
@@ -598,6 +692,37 @@ mod tests {
         assert_ne!(old.cert_sha256_base64, new.cert_sha256_base64);
         assert_eq!(old.device_id, new.device_id);
         assert!(old.token == new.token);
+    }
+
+    #[test]
+    fn window_skips_missed_handoffs_and_recovers_after_exhaustion() {
+        let mut state = State::new().unwrap();
+        state.config.lan_ip = Some(Ipv4Addr::LOCALHOST);
+        let now = OffsetDateTime::from_unix_timestamp(1800000000).unwrap();
+        state.refresh(now).unwrap();
+        state.enable_window().unwrap();
+        let initial = state.pins().unwrap();
+        assert_eq!(initial.len(), 9 * 32);
+        for n in [1, 3, 8] {
+            let next = now + Duration::days(11 * n) + Duration::seconds(1);
+            state.refresh(next).unwrap();
+            let pins = state.pins().unwrap();
+            let skip = n as usize * 32;
+            assert_eq!(pins.len(), initial.len());
+            assert_eq!(pins[..initial.len() - skip], initial[skip..]);
+            let (start, end) = state.validity().unwrap();
+            assert!(start <= next.unix_timestamp() && end - start <= 14 * 86400);
+        }
+        state.refresh(now + Duration::days(365)).unwrap();
+        let new = state.pins().unwrap();
+        assert_eq!(new.len(), initial.len());
+        assert!(
+            !initial
+                .as_chunks::<32>()
+                .0
+                .contains(new.first_chunk::<32>().unwrap())
+        );
+        assert!(!state.maintain(now + Duration::days(366)).unwrap());
     }
 
     #[test]

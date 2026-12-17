@@ -105,8 +105,19 @@ impl Curve {
         Ok(curve)
     }
 
-    pub fn ceiling(&self) -> u32 {
+    /// Maximum position in units of quantum (JS n).
+    pub fn units(&self) -> u32 {
         self.n
+    }
+
+    /// Largest legal terminal amount, including closing adjustments (JS ceiling).
+    pub fn ceiling(&self) -> u32 {
+        self.bands
+            .iter()
+            .filter(|b| b.end >= self.minimum)
+            .map(|b| b.top.saturating_add_signed(b.add))
+            .max()
+            .unwrap()
     }
     pub fn required_loss(&self) -> u32 {
         self.required
