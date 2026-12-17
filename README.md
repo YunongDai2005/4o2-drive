@@ -1,8 +1,14 @@
 # 4O2 Drive
 
+For a shared reply, [call `ask(task, input)`](https://4o2.org/docs). No account or installation is needed. Cyclic capacity comes first. An optional private `{ token }` spends one reserved priority slot per attempt. Capacity carries no resale guarantee.
+
+Already running Ollama, a local OpenAI-compatible server or a raw HTTP service? Use the [direct CLI or Node module](https://4o2.org/docs#local) on that computer without installing Drive.
+
+Use the optional Drive bridge on demand for a browser reaching a local engine or for unattended compute on another device. One click starts linking. Confirm the site and digits in the terminal once. The browser remembers the link without a camera. A macOS lab build used about 6.9 MiB of memory at idle. Pinned WebTransport keeps the engine behind the bridge. Browser permissions still apply. WebKit may require serving the app on loopback when a hosted page cannot reach HTTP loopback.
+
 Run a text action or a streaming file service on a computer you trust. Drive pairs an app with one engine. It starts no model downloads, writes no prompt history and makes no shared-pool calls. Choose an engine whose own network and logging behavior fits the work.
 
-## First reply
+## First browser reply
 
 Use the matching V2 source. Build with `cargo build --locked --release`. Put `target/release/4o2-drive` on PATH or run it by path. Check `4o2-drive --version` and `4o2-drive help invite` before connecting. Older downloads can use a different protocol.
 
@@ -31,7 +37,7 @@ submit.onclick = async () => {
 removeLink.onclick = async () => { send = undefined; await forget() }
 ```
 
-For a terminal on the same computer, use the matching [setup.mjs](https://4o2.org/tools/setup.mjs) with Node 22+. Run `node setup.mjs --local ask "Title" < note.txt`. The CLI requests a short-lived call permit through a pipe and checks the listener before forwarding the input. It also works with a noninteractive `serve`. Set `FOURO2_DRIVE_BIN` and `FOURO2_STATE_DIR` for nonstandard paths.
+If Drive is already running on this computer, use the matching [setup.mjs](https://4o2.org/tools/setup.mjs) with Node 22+. Run `node setup.mjs --local ask "Title" < note.txt`. The CLI requests a short-lived call permit through a pipe and checks the listener before forwarding the input. It also works with a noninteractive `serve`. Set `FOURO2_DRIVE_BIN` and `FOURO2_STATE_DIR` for nonstandard paths.
 
 ## Another device
 
@@ -106,4 +112,4 @@ Use Rust 1.89 or newer. Build with `cargo build --locked --release`. Run `cargo 
 
 On a matching host, `bash scripts/package-release.sh` builds and checks a native archive with Python 3.11+. On macOS and Linux, `bash tests/install.sh dist/*.tar.gz` tests the helpers under a temporary home. The extracted `scripts/install.sh` installs the binary for the current user. Add `--service` for a user service. `scripts/uninstall.sh` preserves private state.
 
-[4O2 developer guide](https://4o2.org/docs) · contact@4o2.org
+[MIT license](LICENSE) · [4O2 developer guide](https://4o2.org/docs) · contact@4o2.org
