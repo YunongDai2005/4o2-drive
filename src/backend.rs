@@ -176,12 +176,20 @@ impl Backend {
         Ok(self.trusted)
     }
 
+    pub fn capability(&self) -> &'static str {
+        if self.kind == Kind::Raw {
+            "bytes"
+        } else {
+            "text"
+        }
+    }
+
     pub async fn status(&self) -> Value {
         let check = tokio::time::timeout(Duration::from_secs(3), self.probe())
             .await
             .ok()
             .and_then(Result::ok);
-        json!({"kind":self.kind,"ready":check==Some(true),"capability":if self.kind==Kind::Raw{"bytes"}else{"text"},
+        json!({"kind":self.kind,"ready":check==Some(true),"capability":self.capability(),
             "localVerified":self.kind==Kind::Ollama && check==Some(true),"probe":true})
     }
 

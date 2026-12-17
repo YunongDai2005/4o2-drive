@@ -73,6 +73,9 @@ async fn invoke(drive: &Drive, state: State, code: u8, body: Body) -> Result<Out
     if code == 0 {
         return Ok((3, full(drive.status(&state).await?)));
     }
+    if code == 4 {
+        return Ok((0, full(drive.backend.capability())));
+    }
     if !matches!(code, 1 | 2) {
         return Err(Error::NotFound);
     }
@@ -83,17 +86,54 @@ async fn invoke(drive: &Drive, state: State, code: u8, body: Body) -> Result<Out
         .try_acquire_owned()
         .map_err(|_| Error::Busy)?;
     let deadline = Instant::now() + CALL_TIMEOUT;
+    // A supplier can finish its response while the upload is still open.
+    // Dropping the request body or reading a source error closes the sender
+    // without a witness. Only a successful EOF authorizes response EOF.
+    let (body, eof) = if code == 2 {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let input = try_unfold((body, tx), |(mut body, tx)| async move {
+            while let Some(frame) = body.frame().await {
+                let frame = frame?;
+                if frame.is_data() {
+                    return Ok::<_, std::io::Error>(Some((frame, (body, tx))));
+                }
+            }
+            let _ = tx.send(());
+            Ok(None)
+        });
+        (StreamBody::new(input).boxed_unsync(), Some(rx))
+    } else {
+        (body, None)
+    };
     let (tag, stream) = timeout_at(deadline, drive.backend.open(code == 2, body))
         .await
         .map_err(|_| Error::Timeout)??;
-    Ok((tag, guard(stream, permit, deadline)))
+    Ok((tag, guard(stream, permit, deadline, eof)))
 }
 
-fn guard(stream: Body, permit: tokio::sync::OwnedSemaphorePermit, deadline: Instant) -> Body {
-    let guarded = try_unfold((stream, permit), move |(mut stream, permit)| async move {
-        let next = timeout_at(deadline, stream.frame()).await?.transpose()?;
-        Ok::<_, std::io::Error>(next.map(|frame| (frame, (stream, permit))))
-    });
+fn guard(
+    stream: Body,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    deadline: Instant,
+    eof: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Body {
+    let guarded = try_unfold(
+        (stream, permit, eof),
+        move |(mut stream, permit, eof)| async move {
+            while let Some(frame) = timeout_at(deadline, stream.frame()).await? {
+                let frame = frame?;
+                if frame.is_data() {
+                    return Ok::<_, std::io::Error>(Some((frame, (stream, permit, eof))));
+                }
+            }
+            if let Some(rx) = eof {
+                timeout_at(deadline, rx)
+                    .await?
+                    .map_err(std::io::Error::other)?;
+            }
+            Ok(None)
+        },
+    );
     StreamBody::new(guarded).boxed_unsync()
 }
 
@@ -149,6 +189,7 @@ async fn handle_http(req: Request<Incoming>, drive: &Drive, plain: bool) -> Resu
         .ok_or(Error::Unauthorized)?;
     let code = match (parts.method, parts.uri.path()) {
         (Method::GET, "/v2/status") => 0,
+        (Method::POST, "/v2/invoke/capability") => 4,
         (Method::POST, "/v2/invoke/text") => 1,
         (Method::POST, "/v2/invoke/bytes") => 2,
         _ => return Err(Error::NotFound),
@@ -266,7 +307,7 @@ async fn dispatch(
     let code = head[0];
     // Consume the status FIN. Dropping recv early sends STOP_SENDING and
     // races a browser waiting for acknowledgement of writer.close().
-    if matches!(code, 0 | 3) {
+    if matches!(code, 0 | 3 | 7) {
         if timeout(READ_TIMEOUT, recv.read(&mut [0u8; 1]))
             .await
             .map_err(|_| Error::Timeout)?
@@ -287,7 +328,7 @@ async fn dispatch(
         }
     }
     let state = drive.snapshot().await?;
-    let op = if matches!(code, 4 | 5) {
+    let op = if matches!(code, 4 | 5 | 7) {
         let op = code - 3;
         drive
             .links

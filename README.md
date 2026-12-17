@@ -51,7 +51,7 @@ In another terminal run `4o2-drive invite --origin https://app.example`. The def
 
 ## Manual compatibility
 
-`4o2-drive pair` prints the long-lived device credential. Keep it private. Use `drive(code)` from `drive.mjs` in memory for HTTP, `drive(code, "wt")` for a single WebTransport pin or `drive(code, "https")` with a trusted certificate. The CLI can still read a private `pair --json` file using `FOURO2_DRIVE`. Shared text fallback through `hybrid` requires the caller’s consent to send that input and literal `allowCloud: true`. A visible local prefix or caller cancellation stops the turn.
+`4o2-drive pair` prints the long-lived device credential. Keep it private. Use `drive(code)` from `drive.mjs` in memory for HTTP, `drive(code, "wt")` for a single WebTransport pin or `drive(code, "https")` with a trusted certificate. The CLI can still read a private `pair --json` file using `FOURO2_DRIVE`. Shared text fallback through `hybrid` requires the caller’s consent to send that input and literal `allowCloud: true`. Only a pre-execution 429 allows a switch. Cancellation, a timeout or any transport failure ends the turn.
 
 ## Choose an engine
 
@@ -66,7 +66,7 @@ Stop the daemon before changing its configuration. Run `serve` again after `init
 4o2-drive init --backend raw --upstream-url http://127.0.0.1:9000/convert
 ```
 
-Choose one of those commands. For raw mode the client call is `await send("bytes", file, { signal })`. Pipe the response body into your destination. The CLI equivalent is `node setup.mjs --local invoke bytes < input.bin > output.bin`. Check the exit code before using an output file.
+Choose one of those commands. For raw mode the client call is `await send("bytes", file, { signal })`. Pipe the response body into your destination. The CLI equivalent is `node setup.mjs --local invoke bytes < input.bin > output.bin`. A raw reply may start early. Successful EOF requires a complete upload and complete output. Check the exit code before using an output file.
 
 ## Transport
 
@@ -75,6 +75,7 @@ The V2 device bundle uses `4o2-drive.v2` and a compact code beginning with `4o2d
 | HTTP with a device bearer token | Request | Response |
 | --- | --- | --- |
 | GET /v2/status | Empty | Device, certificate and backend status |
+| POST /v2/invoke/capability | Empty | Engine kind, `text` or `bytes`, without starting a job |
 | POST /v2/invoke/text | JSON pair of nonempty strings, task then input, up to 64 KiB | SSE or Ollama NDJSON up to 1 MiB |
 | POST /v2/invoke/bytes | Opaque bytes up to 512 MiB | Opaque bytes up to 512 MiB |
 
@@ -87,7 +88,7 @@ The default limit is two simultaneous engine calls with a 120-second deadline. S
 A browser saves one non-exportable HMAC key, random record ID and routing data in this site’s IndexedDB. The key is scoped to device, token generation, exact origin, transport, backend, URL and model. Profiles on the same site and transport share the authorization scope. Forget removes this browser’s record. Use `rotate-token` to revoke every link. Access depends on the local OS, private state and all scripts at the approved origin.
 
 - Loopback HTTP `POST /v2/link` accepts six digits and an optional W for local WebTransport. It requires an allowed origin, the exact loopback Host and interactive `serve --confirm`. `POST /v2/proof` authenticates the current server run for plain loopback calls or a replacement local WebTransport route. The native pipe uses a separate empty-origin scope. Keep the HTTP listener on the trusted machine.
-- WebTransport operation 3 consumes the one-use invitation under the state lock and returns the scoped key and leaf pins. Operations 4 and 5 carry text and bytes. Each replaces the old 51-byte credential with four bytes of UTC seconds, eight random bytes, seven bytes of pin cursor and a 32-byte HMAC. The cursor requests an update. Authentication always uses full certificate hashes. HTTP uses the same proof layout with a boot-bound MAC and a base64url `lnk_` bearer. Keep clocks within 60 seconds. The running daemon checks replay tags in a bounded volatile set.
+- WebTransport operation 3 consumes the one-use invitation under the state lock and returns the scoped key and leaf pins. Operations 4 and 5 carry text and bytes. Operation 7 reads the engine kind using proof domain 4. Each replaces the old 51-byte credential with four bytes of UTC seconds, eight random bytes, seven bytes of pin cursor and a 32-byte HMAC. The cursor requests an update. Authentication always uses full certificate hashes. HTTP uses the same proof layout with a boot-bound MAC and a base64url `lnk_` bearer. Keep clocks within 60 seconds. The running daemon checks replay tags in a bounded volatile set.
 - A changed leaf sets the high bit of the successful reply’s type byte, followed by a count byte and that many 32-byte SHA-256 leaf hashes. Overlapping windows carry the next eight independently keyed leaves, each scheduled 11 days apart. A long sleep can cross several renewals. The nominal remote horizon is about 88–99 days, depending on the current leaf and maintenance timing. After losing that window or changing remote addresses, obtain a fresh invitation. A local link can recover a changed roster through its authenticated HTTP port before writing a call. A changed HTTP port needs a fresh attachment. No payload is retried.
 
 ## Device care

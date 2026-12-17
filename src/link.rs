@@ -196,7 +196,7 @@ impl Links {
     }
 
     // Proof = UTC seconds (4 BE) || random (8) || pin cursor (7) || MAC (32).
-    // Domain 0 proves the listener, 1 and 2 authorize one text or byte call.
+    // Domain 0 proves the listener, 1 and 2 authorize one text or byte call. Domain 4 only reads the engine kind.
     pub fn verify(
         &self,
         state: &State,
@@ -205,7 +205,7 @@ impl Links {
         op: u8,
         proof: &[u8],
     ) -> Result<(), Error> {
-        if proof.len() != 51 || !matches!(op, 1 | 2) {
+        if proof.len() != 51 || !matches!(op, 1 | 2 | 4) {
             return Err(Error::Unauthorized);
         }
         let key = app_key(state, origin, wt)?;
